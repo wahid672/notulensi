@@ -1,0 +1,747 @@
+package api
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+	"github.com/google/uuid"
+	"github.com/notulensi/notulensi/internal/ai"
+	"github.com/notulensi/notulensi/internal/api/webdist"
+	"github.com/notulensi/notulensi/internal/auth"
+	"github.com/notulensi/notulensi/internal/calendar"
+	"github.com/notulensi/notulensi/internal/config"
+	"github.com/notulensi/notulensi/internal/db"
+	"github.com/notulensi/notulensi/internal/pipeline"
+	"github.com/notulensi/notulensi/internal/stt"
+)
+
+var meetLinkPattern = regexp.MustCompile(`^https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?.*)?$`)
+
+type Server struct {
+	cfg       *config.Config
+	store     *db.Store
+	groq      *stt.GroqClient
+	ai        *ai.Client
+	calendar  *calendar.Service
+	processor *pipeline.Processor
+	log       *slog.Logger
+}
+
+func NewServer(
+	cfg *config.Config,
+	store *db.Store,
+	groq *stt.GroqClient,
+	aiClient *ai.Client,
+	cal *calendar.Service,
+	proc *pipeline.Processor,
+	log *slog.Logger,
+) *Server {
+	return &Server{
+		cfg:       cfg,
+		store:     store,
+		groq:      groq,
+		ai:        aiClient,
+		calendar:  cal,
+		processor: proc,
+		log:       log,
+	}
+}
+
+func (s *Server) Router() http.Handler {
+	r := chi.NewRouter()
+	r.Use(middleware.RealIP)
+	r.Use(middleware.Recoverer)
+	r.Use(corsMiddleware)
+
+	r.Route("/api", func(r chi.Router) {
+		r.Get("/health", s.handleHealth)
+		r.Get("/system/capabilities", s.handleCapabilities)
+		r.Post("/auth/register", s.handleRegister)
+		r.Post("/auth/login", s.handleLogin)
+		r.Get("/calendar/callback", s.handleCalendarCallback)
+
+		r.Group(func(r chi.Router) {
+			r.Use(auth.Middleware(s.cfg.JWTSecret))
+
+			r.Get("/me", s.handleMe)
+			r.Put("/me/settings", s.handleUpdateSettings)
+
+			r.Get("/calendar/auth-url", s.handleCalendarAuthURL)
+			r.Post("/calendar/sync", s.handleCalendarSync)
+			r.Post("/calendar/disconnect", s.handleCalendarDisconnect)
+
+			r.Get("/meetings", s.handleListMeetings)
+			r.Post("/meetings/join", s.handleJoinMeeting)
+			r.Post("/meetings/upload", s.handleUploadMeeting)
+			r.Get("/meetings/{id}", s.handleGetMeeting)
+			r.Patch("/meetings/{id}", s.handleUpdateMeeting)
+			r.Delete("/meetings/{id}", s.handleDeleteMeeting)
+			r.Post("/meetings/{id}/stop", s.handleStopMeetingBot)
+			r.Post("/meetings/{id}/reprocess", s.handleReprocessMeeting)
+			r.Get("/meetings/{id}/audio", s.handleGetAudio)
+			r.Get("/meetings/{id}/chat", s.handleListMeetingChat)
+			r.Post("/meetings/{id}/chat", s.handleAskMeeting)
+
+			r.Get("/chat", s.handleListGlobalChat)
+			r.Post("/chat", s.handleAskGlobal)
+			r.Get("/search", s.handleSearch)
+		})
+	})
+
+	// Serve embedded React SPA
+	distFS, err := fs.Sub(webdist.FS, "dist")
+	if err == nil {
+		fileServer := http.FileServer(http.FS(distFS))
+		r.NotFound(func(w http.ResponseWriter, req *http.Request) {
+			if strings.HasPrefix(req.URL.Path, "/api/") {
+				writeError(w, http.StatusNotFound, "endpoint not found")
+				return
+			}
+			cleanPath := strings.TrimPrefix(filepath.ToSlash(req.URL.Path), "/")
+			if cleanPath != "" {
+				if f, err := distFS.Open(cleanPath); err == nil {
+					_ = f.Close()
+					fileServer.ServeHTTP(w, req)
+					return
+				}
+			}
+			indexBytes, err := fs.ReadFile(distFS, "index.html")
+			if err != nil {
+				http.Error(w, "UI not built", http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			_, _ = w.Write(indexBytes)
+		})
+	}
+
+	return r
+}
+
+func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
+	if err := s.store.Ping(r.Context()); err != nil {
+		writeError(w, http.StatusServiceUnavailable, "database unavailable")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"status":      "ok",
+		"active_bots": s.processor.BotManager().ActiveCount(),
+	})
+}
+
+func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
+	userCount, _ := s.store.CountUsers(r.Context())
+	writeJSON(w, http.StatusOK, map[string]any{
+		"groq_stt_configured":     s.groq.Configured(),
+		"llm_configured":          s.ai.Configured(),
+		"google_oauth_configured": s.cfg.GoogleOAuthConfigured(),
+		"embedding_configured":    s.cfg.EmbeddingConfigured(),
+		"live_bot_supported":      runtime.GOOS == "linux",
+		"max_concurrent_bots":     s.cfg.MaxConcurrentBots,
+		"allow_signup":            s.cfg.AllowSignup || userCount == 0,
+	})
+}
+
+func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Name     string `json:"name"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Email == "" || !strings.Contains(req.Email, "@") || len(req.Password) < 6 {
+		writeError(w, http.StatusBadRequest, "valid email and password (min 6 chars) required")
+		return
+	}
+	if req.Name == "" {
+		req.Name = strings.Split(req.Email, "@")[0]
+	}
+
+	count, err := s.store.CountUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to check users")
+		return
+	}
+	if count > 0 && !s.cfg.AllowSignup {
+		writeError(w, http.StatusForbidden, "signups are disabled on this server")
+		return
+	}
+
+	hash, err := auth.HashPassword(req.Password)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to hash password")
+		return
+	}
+
+	user, err := s.store.CreateUser(r.Context(), req.Email, req.Name, hash, s.cfg.DefaultBotName)
+	if err != nil {
+		writeError(w, http.StatusConflict, "email already registered")
+		return
+	}
+	tok, err := auth.IssueToken(s.cfg.JWTSecret, user.ID, user.Email)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to issue token")
+		return
+	}
+	writeJSON(w, http.StatusCreated, map[string]any{"token": tok, "user": user})
+}
+
+func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	user, err := s.store.GetUserByEmail(r.Context(), req.Email)
+	if err != nil || !auth.CheckPassword(user.PasswordHash, req.Password) {
+		writeError(w, http.StatusUnauthorized, "invalid email or password")
+		return
+	}
+	tok, err := auth.IssueToken(s.cfg.JWTSecret, user.ID, user.Email)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to issue token")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{"token": tok, "user": user})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	writeJSON(w, http.StatusOK, user)
+}
+
+func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	var req struct {
+		Name              string `json:"name"`
+		BotName           string `json:"bot_name"`
+		PreferredLanguage string `json:"preferred_language"`
+		AutoJoinEnabled   bool   `json:"auto_join_enabled"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if strings.TrimSpace(req.BotName) == "" {
+		req.BotName = s.cfg.DefaultBotName
+	}
+	if err := s.store.UpdateUserSettings(r.Context(), uid, strings.TrimSpace(req.Name), strings.TrimSpace(req.BotName), strings.TrimSpace(req.PreferredLanguage), req.AutoJoinEnabled); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	user, _ := s.store.GetUserByID(r.Context(), uid)
+	writeJSON(w, http.StatusOK, user)
+}
+
+func (s *Server) handleCalendarAuthURL(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	authURL, err := s.calendar.AuthURL(uid)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"url": authURL})
+}
+
+func (s *Server) handleCalendarCallback(w http.ResponseWriter, r *http.Request) {
+	code := r.URL.Query().Get("code")
+	state := r.URL.Query().Get("state")
+	if code == "" || state == "" {
+		http.Redirect(w, r, "/settings?calendar=error", http.StatusFound)
+		return
+	}
+	uid, err := s.calendar.HandleCallback(r.Context(), code, state)
+	if err != nil {
+		s.log.Warn("google calendar callback failed", "err", err)
+		http.Redirect(w, r, "/settings?calendar=error", http.StatusFound)
+		return
+	}
+	if user, err := s.store.GetUserByID(r.Context(), uid); err == nil {
+		_, _ = s.calendar.SyncUser(r.Context(), user)
+	}
+	http.Redirect(w, r, "/settings?calendar=connected", http.StatusFound)
+}
+
+func (s *Server) handleCalendarSync(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	n, err := s.calendar.SyncUser(r.Context(), user)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]int{"synced": n})
+}
+
+func (s *Server) handleCalendarDisconnect(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	if err := s.store.DisconnectGoogle(r.Context(), uid); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleListMeetings(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	q := r.URL.Query().Get("q")
+	meetings, err := s.store.ListMeetings(r.Context(), uid, q)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if meetings == nil {
+		meetings = []db.Meeting{}
+	}
+	writeJSON(w, http.StatusOK, meetings)
+}
+
+func (s *Server) handleJoinMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	var req struct {
+		Title    string `json:"title"`
+		MeetURL  string `json:"meet_url"`
+		Language string `json:"language"`
+		BotName  string `json:"bot_name"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+
+	req.MeetURL = strings.TrimSpace(req.MeetURL)
+	if !meetLinkPattern.MatchString(req.MeetURL) {
+		writeError(w, http.StatusBadRequest, "valid Google Meet URL required (https://meet.google.com/xxx-yyyy-zzz)")
+		return
+	}
+	if strings.TrimSpace(req.Title) == "" {
+		req.Title = "Google Meet (" + time.Now().Format("02 Jan 15:04") + ")"
+	}
+	lang := strings.TrimSpace(req.Language)
+	if lang == "" {
+		lang = user.PreferredLanguage
+	}
+
+	m := &db.Meeting{
+		ID:       uuid.New(),
+		UserID:   uid,
+		Title:    strings.TrimSpace(req.Title),
+		MeetURL:  req.MeetURL,
+		Source:   "manual",
+		Status:   "joining",
+		Language: lang,
+	}
+	if err := s.store.CreateMeeting(r.Context(), m); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	botName := strings.TrimSpace(req.BotName)
+	if botName == "" {
+		botName = user.BotName
+	}
+
+	if err := s.processor.BotManager().StartBot(context.Background(), m, botName); err != nil {
+		_ = s.store.UpdateMeetingStatus(r.Context(), m.ID, "failed", err.Error())
+		m.Status = "failed"
+		m.ErrorMessage = err.Error()
+		writeJSON(w, http.StatusConflict, m)
+		return
+	}
+
+	writeJSON(w, http.StatusCreated, m)
+}
+
+func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+
+	// Max 500 MB upload
+	r.Body = http.MaxBytesReader(w, r.Body, 500<<20)
+	if err := r.ParseMultipartForm(32 << 20); err != nil {
+		writeError(w, http.StatusBadRequest, "failed to parse upload (max 500MB)")
+		return
+	}
+
+	file, header, err := r.FormFile("file")
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "file field is required")
+		return
+	}
+	defer file.Close()
+
+	title := strings.TrimSpace(r.FormValue("title"))
+	if title == "" {
+		title = strings.TrimSuffix(header.Filename, filepath.Ext(header.Filename))
+	}
+	lang := strings.TrimSpace(r.FormValue("language"))
+	if lang == "" {
+		lang = user.PreferredLanguage
+	}
+
+	meetingID := uuid.New()
+	_ = os.MkdirAll(s.cfg.AudioDir, 0o755)
+	ext := strings.ToLower(filepath.Ext(header.Filename))
+	if ext == "" {
+		ext = ".audio"
+	}
+	rawPath := filepath.Join(s.cfg.AudioDir, meetingID.String()+"_raw"+ext)
+	finalOggPath := filepath.Join(s.cfg.AudioDir, meetingID.String()+".ogg")
+
+	dst, err := os.Create(rawPath)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to save uploaded file")
+		return
+	}
+	if _, err := io.Copy(dst, file); err != nil {
+		_ = dst.Close()
+		_ = os.Remove(rawPath)
+		writeError(w, http.StatusInternalServerError, "failed to write uploaded file")
+		return
+	}
+	_ = dst.Close()
+
+	m := &db.Meeting{
+		ID:        meetingID,
+		UserID:    uid,
+		Title:     title,
+		Source:    "upload",
+		Status:    "processing",
+		Language:  lang,
+		AudioPath: rawPath,
+	}
+	if err := s.store.CreateMeeting(r.Context(), m); err != nil {
+		_ = os.Remove(rawPath)
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	go func() {
+		bg := context.Background()
+		audioToUse := rawPath
+		if err := stt.NormalizeToOpus(bg, rawPath, finalOggPath); err == nil {
+			_ = os.Remove(rawPath)
+			audioToUse = finalOggPath
+			dur := stt.ProbeDuration(bg, finalOggPath)
+			_ = s.store.UpdateMeetingAudio(bg, meetingID, finalOggPath, dur)
+		}
+		if err := s.processor.ProcessAudio(bg, meetingID, audioToUse, nil); err != nil {
+			s.log.Error("upload processing failed", "meeting_id", meetingID, "err", err)
+			_ = s.store.UpdateMeetingStatus(bg, meetingID, "failed", err.Error())
+		}
+	}()
+
+	writeJSON(w, http.StatusCreated, m)
+}
+
+func (s *Server) handleGetMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	m, err := s.store.GetMeeting(r.Context(), uid, id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "meeting not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	segments, err := s.store.ListTranscriptSegments(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if segments == nil {
+		segments = []db.TranscriptSegment{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"meeting":  m,
+		"segments": segments,
+	})
+}
+
+func (s *Server) handleUpdateMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	var req struct {
+		Title string `json:"title"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Title) == "" {
+		writeError(w, http.StatusBadRequest, "title is required")
+		return
+	}
+	if err := s.store.UpdateMeetingTitle(r.Context(), uid, id, req.Title); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	m, _ := s.store.GetMeeting(r.Context(), uid, id)
+	writeJSON(w, http.StatusOK, m)
+}
+
+func (s *Server) handleDeleteMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	s.processor.BotManager().StopBot(id)
+	audioPath, err := s.store.DeleteMeeting(r.Context(), uid, id)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "meeting not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if audioPath != "" {
+		_ = os.Remove(audioPath)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleStopMeetingBot(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	if _, err := s.store.GetMeeting(r.Context(), uid, id); err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	stopped := s.processor.BotManager().StopBot(id)
+	writeJSON(w, http.StatusOK, map[string]bool{"stopped": stopped})
+}
+
+func (s *Server) handleReprocessMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	m, err := s.store.GetMeeting(r.Context(), uid, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	if m.AudioPath == "" {
+		writeError(w, http.StatusBadRequest, "no audio file available for this meeting")
+		return
+	}
+	if _, err := os.Stat(m.AudioPath); err != nil {
+		writeError(w, http.StatusNotFound, "audio file missing on disk")
+		return
+	}
+	_ = s.store.UpdateMeetingStatus(r.Context(), id, "processing", "")
+	go func() {
+		if err := s.processor.ProcessAudio(context.Background(), id, m.AudioPath, nil); err != nil {
+			_ = s.store.UpdateMeetingStatus(context.Background(), id, "failed", err.Error())
+		}
+	}()
+	writeJSON(w, http.StatusAccepted, map[string]string{"status": "processing"})
+}
+
+func (s *Server) handleGetAudio(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	m, err := s.store.GetMeeting(r.Context(), uid, id)
+	if err != nil || m.AudioPath == "" {
+		writeError(w, http.StatusNotFound, "audio not found")
+		return
+	}
+	if _, err := os.Stat(m.AudioPath); err != nil {
+		writeError(w, http.StatusNotFound, "audio file missing")
+		return
+	}
+	http.ServeFile(w, r, m.AudioPath)
+}
+
+func (s *Server) handleListMeetingChat(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	if _, err := s.store.GetMeeting(r.Context(), uid, id); err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	msgs, err := s.store.ListChatMessages(r.Context(), uid, &id, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msgs == nil {
+		msgs = []db.ChatMessage{}
+	}
+	writeJSON(w, http.StatusOK, msgs)
+}
+
+func (s *Server) handleAskMeeting(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	m, err := s.store.GetMeeting(r.Context(), uid, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	var req struct {
+		Question string `json:"question"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Question) == "" {
+		writeError(w, http.StatusBadRequest, "question is required")
+		return
+	}
+
+	history, _ := s.store.ListChatMessages(r.Context(), uid, &id, 20)
+	segments, _ := s.store.ListTranscriptSegments(r.Context(), id)
+
+	answer, err := s.ai.AskMeeting(r.Context(), m, segments, history, strings.TrimSpace(req.Question))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+
+	_, _ = s.store.AppendChatMessage(r.Context(), uid, &id, "user", strings.TrimSpace(req.Question))
+	assistantMsg, _ := s.store.AppendChatMessage(r.Context(), uid, &id, "assistant", answer)
+	writeJSON(w, http.StatusOK, assistantMsg)
+}
+
+func (s *Server) handleListGlobalChat(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	msgs, err := s.store.ListChatMessages(r.Context(), uid, nil, 50)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if msgs == nil {
+		msgs = []db.ChatMessage{}
+	}
+	writeJSON(w, http.StatusOK, msgs)
+}
+
+func (s *Server) handleAskGlobal(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	var req struct {
+		Question string `json:"question"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Question) == "" {
+		writeError(w, http.StatusBadRequest, "question is required")
+		return
+	}
+	history, _ := s.store.ListChatMessages(r.Context(), uid, nil, 20)
+	answer, hits, err := s.ai.AskGlobal(r.Context(), uid, history, strings.TrimSpace(req.Question))
+	if err != nil {
+		writeError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	_, _ = s.store.AppendChatMessage(r.Context(), uid, nil, "user", strings.TrimSpace(req.Question))
+	assistantMsg, _ := s.store.AppendChatMessage(r.Context(), uid, nil, "assistant", answer)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"message": assistantMsg,
+		"sources": hits,
+	})
+}
+
+func (s *Server) handleSearch(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	q := strings.TrimSpace(r.URL.Query().Get("q"))
+	if q == "" {
+		writeJSON(w, http.StatusOK, []db.SearchHit{})
+		return
+	}
+	hits, err := s.store.SearchChunksFTS(r.Context(), uid, nil, q, 15)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if hits == nil {
+		hits = []db.SearchHit{}
+	}
+	writeJSON(w, http.StatusOK, hits)
+}
+
+func corsMiddleware(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Access-Control-Allow-Origin", "*")
+		w.Header().Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
+		w.Header().Set("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+		if r.Method == http.MethodOptions {
+			w.WriteHeader(http.StatusNoContent)
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func writeJSON(w http.ResponseWriter, status int, payload any) {
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(payload)
+}
+
+func writeError(w http.ResponseWriter, status int, msg string) {
+	writeJSON(w, status, map[string]string{"error": fmt.Sprintf("%s", msg)})
+}

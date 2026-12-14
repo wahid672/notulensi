@@ -1,0 +1,412 @@
+package ai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/google/uuid"
+	"github.com/notulensi/notulensi/internal/config"
+	"github.com/notulensi/notulensi/internal/db"
+)
+
+type ChatMessage struct {
+	Role    string `json:"role"`
+	Content string `json:"content"`
+}
+
+type Client struct {
+	cfg        *config.Config
+	store      *db.Store
+	httpClient *http.Client
+}
+
+func NewClient(cfg *config.Config, store *db.Store) *Client {
+	return &Client{
+		cfg:   cfg,
+		store: store,
+		httpClient: &http.Client{
+			Timeout: 90 * time.Second,
+		},
+	}
+}
+
+func (c *Client) Configured() bool {
+	return c.cfg.LLMAPIKey != ""
+}
+
+// Summarize produces structured notes (overview, key points, decisions, action items, topics).
+func (c *Client) Summarize(ctx context.Context, title, language string, segments []db.TranscriptSegment) (*db.MeetingSummary, error) {
+	if len(segments) == 0 {
+		return &db.MeetingSummary{
+			Overview: "No speech detected in the recording.",
+		}, nil
+	}
+	if !c.Configured() {
+		return &db.MeetingSummary{
+			Overview: "Transcript completed. Configure GROQ_API_KEY / LLM_API_KEY to enable AI summaries.",
+		}, nil
+	}
+
+	transcriptText := FormatTranscriptForLLM(segments, 45000)
+
+	langHint := "Write the summary in the same primary language used in the meeting transcript."
+	if strings.TrimSpace(language) == "id" {
+		langHint = "Write the summary in natural, clear Bahasa Indonesia."
+	}
+
+	sysPrompt := fmt.Sprintf(`You are an expert AI meeting notetaker like MeetingChai.
+Analyze the meeting transcript and return ONLY a valid JSON object (no markdown fences, no extra prose) with this exact schema:
+{
+  "overview": "Concise 2-4 sentence executive summary of the meeting",
+  "key_points": ["point 1", "point 2"],
+  "decisions": ["decision 1"],
+  "action_items": [
+    {"task": "clear action item", "owner": "person name or Unassigned", "deadline": "mentioned date or empty string"}
+  ],
+  "topics": ["short topic tag 1", "short topic tag 2"]
+}
+%s
+Only include facts explicitly grounded in the transcript.`, langHint)
+
+	userPrompt := fmt.Sprintf("Meeting Title: %s\n\nTranscript:\n%s", title, transcriptText)
+
+	raw, err := c.chatCompletion(ctx, []ChatMessage{
+		{Role: "system", Content: sysPrompt},
+		{Role: "user", Content: userPrompt},
+	}, true)
+	if err != nil {
+		return nil, err
+	}
+
+	cleaned := stripJSONFences(raw)
+	var summary db.MeetingSummary
+	if err := json.Unmarshal([]byte(cleaned), &summary); err != nil {
+		return &db.MeetingSummary{
+			Overview: strings.TrimSpace(raw),
+		}, nil
+	}
+	return &summary, nil
+}
+
+// BuildAndStoreChunks splits transcript segments into searchable chunks for FTS and optional pgvector embeddings.
+func (c *Client) BuildAndStoreChunks(ctx context.Context, userID, meetingID uuid.UUID, segments []db.TranscriptSegment) error {
+	if len(segments) == 0 {
+		return nil
+	}
+
+	var chunks []db.TranscriptChunk
+	var buf strings.Builder
+	chunkStart := segments[0].StartSec
+	chunkEnd := segments[0].EndSec
+
+	flush := func() {
+		txt := strings.TrimSpace(buf.String())
+		if txt == "" {
+			return
+		}
+		chunks = append(chunks, db.TranscriptChunk{
+			MeetingID:  meetingID,
+			UserID:     userID,
+			ChunkIndex: len(chunks),
+			StartSec:   chunkStart,
+			EndSec:     chunkEnd,
+			Content:    txt,
+		})
+		buf.Reset()
+	}
+
+	for _, seg := range segments {
+		line := fmt.Sprintf("[%s] %s: %s\n", FormatTimestamp(seg.StartSec), seg.SpeakerName, seg.Text)
+		if buf.Len() > 0 && buf.Len()+len(line) > 1200 {
+			flush()
+			chunkStart = seg.StartSec
+		}
+		if buf.Len() == 0 {
+			chunkStart = seg.StartSec
+		}
+		buf.WriteString(line)
+		chunkEnd = seg.EndSec
+	}
+	flush()
+
+	if c.cfg.EmbeddingConfigured() {
+		for i := range chunks {
+			if vec, err := c.embedText(ctx, chunks[i].Content); err == nil && len(vec) == 1536 {
+				chunks[i].Embedding = vec
+			}
+		}
+	}
+
+	return c.store.ReplaceTranscriptChunks(ctx, meetingID, chunks)
+}
+
+// AskMeeting answers a user question grounded in a single meeting's transcript & summary.
+func (c *Client) AskMeeting(ctx context.Context, meeting *db.Meeting, segments []db.TranscriptSegment, history []db.ChatMessage, question string) (string, error) {
+	if !c.Configured() {
+		return "", errors.New("GROQ_API_KEY / LLM_API_KEY is not configured")
+	}
+
+	transcriptCtx := FormatTranscriptForLLM(segments, 40000)
+	if len(segments) > 0 && len(transcriptCtx) >= 39000 {
+		// If very long meeting, also pull top FTS chunks for the question
+		hits, _ := c.store.SearchChunksFTS(ctx, meeting.UserID, &meeting.ID, question, 6)
+		if len(hits) > 0 {
+			var b strings.Builder
+			b.WriteString("Most relevant excerpts:\n")
+			for _, h := range hits {
+				b.WriteString(fmt.Sprintf("--- [%s - %s] ---\n%s\n", FormatTimestamp(h.StartSec), FormatTimestamp(h.EndSec), h.Content))
+			}
+			b.WriteString("\nOpening transcript context:\n")
+			b.WriteString(FormatTranscriptForLLM(segments, 24000))
+			transcriptCtx = b.String()
+		}
+	}
+
+	var sumText string
+	if meeting.Summary != nil {
+		b, _ := json.Marshal(meeting.Summary)
+		sumText = string(b)
+	}
+
+	sysPrompt := fmt.Sprintf(`You are Notulensi Ask AI, an accurate meeting assistant.
+Answer the user's question based strictly on this meeting's transcript and summary.
+Always cite speaker names and timestamps like [04:12] when referencing what was said.
+If something was not discussed in the meeting, clearly say so. Respond in the same language as the user's question.
+
+Meeting Title: %s
+Summary JSON: %s
+
+Transcript:
+%s`, meeting.Title, sumText, transcriptCtx)
+
+	msgs := []ChatMessage{{Role: "system", Content: sysPrompt}}
+	startIdx := 0
+	if len(history) > 10 {
+		startIdx = len(history) - 10
+	}
+	for _, h := range history[startIdx:] {
+		msgs = append(msgs, ChatMessage{Role: h.Role, Content: h.Content})
+	}
+	msgs = append(msgs, ChatMessage{Role: "user", Content: question})
+
+	return c.chatCompletion(ctx, msgs, false)
+}
+
+// AskGlobal searches across all user's meetings (pgvector if configured + Postgres FTS + recent overviews).
+func (c *Client) AskGlobal(ctx context.Context, userID uuid.UUID, history []db.ChatMessage, question string) (string, []db.SearchHit, error) {
+	if !c.Configured() {
+		return "", nil, errors.New("GROQ_API_KEY / LLM_API_KEY is not configured")
+	}
+
+	var hits []db.SearchHit
+	if c.cfg.EmbeddingConfigured() {
+		if qVec, err := c.embedText(ctx, question); err == nil && len(qVec) == 1536 {
+			if vecHits, err := c.store.SearchChunksVector(ctx, userID, nil, qVec, 8); err == nil {
+				hits = append(hits, vecHits...)
+			}
+		}
+	}
+
+	if ftsHits, err := c.store.SearchChunksFTS(ctx, userID, nil, question, 8); err == nil {
+		seen := make(map[string]bool)
+		for _, h := range hits {
+			seen[fmt.Sprintf("%s:%.1f", h.MeetingID, h.StartSec)] = true
+		}
+		for _, h := range ftsHits {
+			k := fmt.Sprintf("%s:%.1f", h.MeetingID, h.StartSec)
+			if !seen[k] {
+				hits = append(hits, h)
+				seen[k] = true
+			}
+		}
+	}
+
+	recentMeetings, _ := c.store.ListRecentMeetingOverviews(ctx, userID, 10)
+
+	var ctxBuilder strings.Builder
+	if len(hits) > 0 {
+		ctxBuilder.WriteString("Relevant transcript excerpts across your meetings:\n")
+		for i, h := range hits {
+			if i >= 10 {
+				break
+			}
+			ctxBuilder.WriteString(fmt.Sprintf("\n[Source %d | Meeting: %q | Time: %s - %s]\n%s\n",
+				i+1, h.MeetingTitle, FormatTimestamp(h.StartSec), FormatTimestamp(h.EndSec), h.Content))
+		}
+	}
+	if len(recentMeetings) > 0 {
+		ctxBuilder.WriteString("\nRecent meeting summaries:\n")
+		for _, m := range recentMeetings {
+			overview := ""
+			if m.Summary != nil {
+				overview = m.Summary.Overview
+			}
+			ctxBuilder.WriteString(fmt.Sprintf("- %s (%s): %s\n", m.Title, m.CreatedAt.Format("2006-01-02"), overview))
+		}
+	}
+
+	sysPrompt := fmt.Sprintf(`You are Notulensi Second Brain, an AI assistant that answers questions across the user's meeting history.
+Use the retrieved meeting excerpts and summaries below to answer accurately.
+Always mention which meeting title and timestamp [MM:SS] your answer comes from.
+If the records do not contain enough information, state that honestly. Reply in the same language as the user's question.
+
+%s`, ctxBuilder.String())
+
+	msgs := []ChatMessage{{Role: "system", Content: sysPrompt}}
+	startIdx := 0
+	if len(history) > 8 {
+		startIdx = len(history) - 8
+	}
+	for _, h := range history[startIdx:] {
+		msgs = append(msgs, ChatMessage{Role: h.Role, Content: h.Content})
+	}
+	msgs = append(msgs, ChatMessage{Role: "user", Content: question})
+
+	answer, err := c.chatCompletion(ctx, msgs, false)
+	return answer, hits, err
+}
+
+func (c *Client) chatCompletion(ctx context.Context, messages []ChatMessage, jsonMode bool) (string, error) {
+	payload := map[string]any{
+		"model":       c.cfg.LLMModel,
+		"messages":    messages,
+		"temperature": 0.2,
+	}
+	if jsonMode {
+		payload["response_format"] = map[string]string{"type": "json_object"}
+	}
+	rawBody, err := json.Marshal(payload)
+	if err != nil {
+		return "", err
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.LLMBaseURL+"/chat/completions", bytes.NewReader(rawBody))
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.cfg.LLMAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+
+	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
+	if err != nil {
+		return "", err
+	}
+
+	// Fallback if provider rejects response_format json_object
+	if resp.StatusCode == http.StatusBadRequest && jsonMode {
+		delete(payload, "response_format")
+		retryBody, _ := json.Marshal(payload)
+		req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.LLMBaseURL+"/chat/completions", bytes.NewReader(retryBody))
+		req2.Header.Set("Authorization", "Bearer "+c.cfg.LLMAPIKey)
+		req2.Header.Set("Content-Type", "application/json")
+		resp2, err2 := c.httpClient.Do(req2)
+		if err2 != nil {
+			return "", err2
+		}
+		defer resp2.Body.Close()
+		respBytes, _ = io.ReadAll(io.LimitReader(resp2.Body, 4<<20))
+		resp.StatusCode = resp2.StatusCode
+	}
+
+	if resp.StatusCode >= 300 {
+		return "", fmt.Errorf("llm status %d: %s", resp.StatusCode, string(respBytes))
+	}
+
+	var parsed struct {
+		Choices []struct {
+			Message struct {
+				Content string `json:"content"`
+			} `json:"message"`
+		} `json:"choices"`
+	}
+	if err := json.Unmarshal(respBytes, &parsed); err != nil {
+		return "", err
+	}
+	if len(parsed.Choices) == 0 {
+		return "", errors.New("llm returned empty choices")
+	}
+	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+}
+
+func (c *Client) embedText(ctx context.Context, text string) ([]float32, error) {
+	payload := map[string]any{
+		"model": c.cfg.EmbeddingModel,
+		"input": text,
+	}
+	rawBody, _ := json.Marshal(payload)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.EmbeddingBaseURL+"/embeddings", bytes.NewReader(rawBody))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+c.cfg.EmbeddingAPIKey)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("embedding status %d", resp.StatusCode)
+	}
+	var parsed struct {
+		Data []struct {
+			Embedding []float32 `json:"embedding"`
+		} `json:"data"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&parsed); err != nil {
+		return nil, err
+	}
+	if len(parsed.Data) == 0 {
+		return nil, errors.New("empty embedding")
+	}
+	return parsed.Data[0].Embedding, nil
+}
+
+func FormatTranscriptForLLM(segments []db.TranscriptSegment, maxChars int) string {
+	var b strings.Builder
+	for _, s := range segments {
+		line := fmt.Sprintf("[%s] %s: %s\n", FormatTimestamp(s.StartSec), s.SpeakerName, s.Text)
+		if maxChars > 0 && b.Len()+len(line) > maxChars {
+			b.WriteString("\n[... transcript truncated ...]\n")
+			break
+		}
+		b.WriteString(line)
+	}
+	return b.String()
+}
+
+func FormatTimestamp(sec float64) string {
+	if sec < 0 {
+		sec = 0
+	}
+	total := int(sec)
+	h := total / 3600
+	m := (total % 3600) / 60
+	s := total % 60
+	if h > 0 {
+		return fmt.Sprintf("%02d:%02d:%02d", h, m, s)
+	}
+	return fmt.Sprintf("%02d:%02d", m, s)
+}
+
+func stripJSONFences(s string) string {
+	s = strings.TrimSpace(s)
+	s = strings.TrimPrefix(s, "```json")
+	s = strings.TrimPrefix(s, "```")
+	s = strings.TrimSuffix(s, "```")
+	return strings.TrimSpace(s)
+}

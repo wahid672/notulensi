@@ -1,0 +1,360 @@
+import { chromium } from "playwright";
+import fs from "node:fs";
+import readline from "node:readline";
+
+function parseArgs() {
+  const args = process.argv.slice(2);
+  const out = {
+    url: process.env.MEET_URL || "",
+    name: process.env.BOT_NAME || "Notulensi Bot",
+    profileDir: process.env.BOT_PROFILE_DIR || `/tmp/meet-profiles/default-${Date.now()}`,
+    joinTimeoutMs: Number(process.env.BOT_JOIN_TIMEOUT_MS || 300_000),
+    maxDurationMs: Number(process.env.BOT_MAX_DURATION_MS || 10_800_000),
+    lonelyTimeoutMs: Number(process.env.BOT_LONELY_TIMEOUT_MS || 60_000),
+  };
+  for (let i = 0; i < args.length; i++) {
+    const k = args[i];
+    const v = args[i + 1];
+    if (k === "--url" && v) out.url = v;
+    if (k === "--name" && v) out.name = v;
+    if (k === "--profile-dir" && v) out.profileDir = v;
+    if (k === "--join-timeout-ms" && v) out.joinTimeoutMs = Number(v);
+    if (k === "--max-duration-ms" && v) out.maxDurationMs = Number(v);
+    if (k === "--lonely-timeout-ms" && v) out.lonelyTimeoutMs = Number(v);
+  }
+  return out;
+}
+
+function emit(payload) {
+  process.stdout.write(JSON.stringify({ ts_ms: Date.now(), ...payload }) + "\n");
+}
+
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+async function clickFirstMatching(page, selectors, timeout = 1500) {
+  for (const sel of selectors) {
+    try {
+      const loc = page.locator(sel).first();
+      if (await loc.isVisible({ timeout })) {
+        await loc.click({ timeout: 3000 });
+        return true;
+      }
+    } catch {
+      // try next selector
+    }
+  }
+  return false;
+}
+
+async function main() {
+  const cfg = parseArgs();
+  if (!cfg.url) {
+    emit({ event: "error", message: "missing --url" });
+    process.exit(1);
+  }
+
+  fs.mkdirSync(cfg.profileDir, { recursive: true });
+  emit({ event: "launching" });
+
+  let context;
+  let stopping = false;
+
+  const shutdown = async (reason) => {
+    if (stopping) return;
+    stopping = true;
+    emit({ event: "ending", reason });
+    try {
+      if (context) {
+        const page = context.pages()[0];
+        if (page) {
+          await clickFirstMatching(
+            page,
+            [
+              'button[aria-label*="Leave call" i]',
+              'button[aria-label*="Keluar dari panggilan" i]',
+              'button[aria-label*="Keluar" i]',
+            ],
+            800
+          );
+          await sleep(400);
+        }
+        await context.close();
+      }
+    } catch {
+      // ignore close errors
+    } finally {
+      emit({ event: "ended", reason });
+      process.exit(0);
+    }
+  };
+
+  process.on("SIGINT", () => void shutdown("sigint"));
+  process.on("SIGTERM", () => void shutdown("sigterm"));
+
+  const rl = readline.createInterface({ input: process.stdin, crlfDelay: Infinity });
+  rl.on("line", (line) => {
+    if (line.trim().toLowerCase() === "stop") {
+      void shutdown("requested_stop");
+    }
+  });
+
+  try {
+    context = await chromium.launchPersistentContext(cfg.profileDir, {
+      headless: true,
+      args: [
+        "--no-sandbox",
+        "--disable-setuid-sandbox",
+        "--disable-dev-shm-usage",
+        "--disable-blink-features=AutomationControlled",
+        "--use-fake-ui-for-media-stream",
+        "--use-fake-device-for-media-stream",
+        "--autoplay-policy=no-user-gesture-required",
+        "--window-size=1280,720",
+        "--lang=en-US",
+      ],
+      viewport: { width: 1280, height: 720 },
+      permissions: ["microphone", "camera"],
+      userAgent:
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
+    });
+
+    const page = context.pages()[0] || (await context.newPage());
+
+    await page.addInitScript(() => {
+      Object.defineProperty(navigator, "webdriver", { get: () => undefined });
+      Object.defineProperty(navigator, "languages", { get: () => ["en-US", "en", "id"] });
+    });
+
+    await page.goto(cfg.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
+    await sleep(3000);
+
+    // Dismiss any initial modal ("Got it", "Continue without microphone and camera", etc.)
+    await clickFirstMatching(
+      page,
+      [
+        'button:has-text("Got it")',
+        'button:has-text("Mengerti")',
+        'button:has-text("Dismiss")',
+        'button:has-text("Continue without")',
+      ],
+      1200
+    );
+
+    // Mute mic and camera on pre-join screen if toggled on
+    await clickFirstMatching(
+      page,
+      [
+        'div[role="button"][aria-label*="Turn off microphone" i]',
+        'button[aria-label*="Turn off microphone" i]',
+        'div[role="button"][aria-label*="Nonaktifkan mikrofon" i]',
+        'button[aria-label*="Nonaktifkan mikrofon" i]',
+      ],
+      1000
+    );
+    await clickFirstMatching(
+      page,
+      [
+        'div[role="button"][aria-label*="Turn off camera" i]',
+        'button[aria-label*="Turn off camera" i]',
+        'div[role="button"][aria-label*="Nonaktifkan kamera" i]',
+        'button[aria-label*="Nonaktifkan kamera" i]',
+      ],
+      1000
+    );
+
+    // Fill guest name if prompted
+    const nameSelectors = [
+      'input[placeholder*="Your name" i]',
+      'input[aria-label*="Your name" i]',
+      'input[placeholder*="Nama Anda" i]',
+      'input[aria-label*="Nama Anda" i]',
+      'input[type="text"]',
+    ];
+    for (const sel of nameSelectors) {
+      try {
+        const input = page.locator(sel).first();
+        if (await input.isVisible({ timeout: 1200 })) {
+          await input.fill(cfg.name);
+          break;
+        }
+      } catch {
+        // continue
+      }
+    }
+
+    await sleep(500);
+
+    // Click Join / Ask to join
+    const clickedJoin = await clickFirstMatching(
+      page,
+      [
+        'button:has-text("Ask to join")',
+        'button:has-text("Join now")',
+        'button:has-text("Minta bergabung")',
+        'button:has-text("Gabung sekarang")',
+        'button:has-text("Join")',
+        'button:has-text("Gabung")',
+      ],
+      2500
+    );
+
+    if (!clickedJoin) {
+      emit({
+        event: "error",
+        message: "Could not find Join / Ask to join button (meeting may require Google sign-in)",
+      });
+      await shutdown("join_button_not_found");
+      return;
+    }
+
+    emit({ event: "waiting_room" });
+
+    // Wait until Leave Call button is visible (meaning bot is admitted into the call)
+    const joinDeadline = Date.now() + cfg.joinTimeoutMs;
+    let joined = false;
+
+    while (!stopping && Date.now() < joinDeadline) {
+      const inCall = await page.evaluate(() => {
+        const leaveBtn = document.querySelector(
+          'button[aria-label*="Leave call" i], button[aria-label*="Keluar dari panggilan" i], button[aria-label*="Keluar" i]'
+        );
+        return Boolean(leaveBtn);
+      });
+      if (inCall) {
+        joined = true;
+        break;
+      }
+
+      const denied = await page.evaluate(() => {
+        const txt = (document.body?.innerText || "").toLowerCase();
+        return (
+          txt.includes("you can't join this video call") ||
+          txt.includes("denied your request") ||
+          txt.includes("anda tidak dapat bergabung") ||
+          txt.includes("no one responded")
+        );
+      });
+      if (denied) {
+        emit({ event: "error", message: "Entry denied or meeting ended before admission" });
+        await shutdown("entry_denied");
+        return;
+      }
+
+      await sleep(1000);
+    }
+
+    if (!joined) {
+      emit({ event: "error", message: "Timed out waiting in Google Meet lobby" });
+      await shutdown("join_timeout");
+      return;
+    }
+
+    emit({ event: "joined" });
+
+    // Observe active speakers & meeting end state
+    const callDeadline = Date.now() + cfg.maxDurationMs;
+    let lonelySince = null;
+    let lastSpeaker = "";
+    let lastSpeakerEmitAt = 0;
+
+    while (!stopping && Date.now() < callDeadline) {
+      const state = await page.evaluate((botName) => {
+        const txt = (document.body?.innerText || "").toLowerCase();
+        const ended =
+          txt.includes("you've been removed") ||
+          txt.includes("the call ended") ||
+          txt.includes("return to home screen") ||
+          txt.includes("anda telah dikeluarkan") ||
+          txt.includes("panggilan berakhir");
+
+        const leaveBtn = document.querySelector(
+          'button[aria-label*="Leave call" i], button[aria-label*="Keluar dari panggilan" i], button[aria-label*="Keluar" i]'
+        );
+
+        // Participant count estimation from tiles or People badge
+        const tiles = Array.from(document.querySelectorAll("[data-participant-id]"));
+        let participantCount = tiles.length;
+        if (participantCount === 0) {
+          const peopleBtn = document.querySelector(
+            'button[aria-label*="Show everyone" i], button[aria-label*="Tampilkan semua orang" i]'
+          );
+          if (peopleBtn) {
+            const match = (peopleBtn.textContent || "").match(/\d+/);
+            if (match) participantCount = parseInt(match[0], 10);
+          }
+        }
+
+        // Active speaker heuristic across Meet DOM tiles & speaking indicators
+        let activeSpeaker = "";
+        for (const tile of tiles) {
+          // Google Meet renders speaking waves/rings or elevated border classes on active speaking tile
+          const speakingIndicator = tile.querySelector(
+            '[aria-label*="speaking" i], [jscontroller][style*="border"], .IisKdb, .tC2Wod, [data-is-speaking="true"]'
+          );
+          const audioBars = tile.querySelectorAll('[jsname="A3G6hb"] > div, [class*="speaking" i]');
+          let looksActive = Boolean(speakingIndicator) || audioBars.length > 0;
+
+          if (!looksActive) {
+            const style = window.getComputedStyle(tile);
+            if (style.boxShadow && style.boxShadow !== "none" && style.boxShadow.includes("rgb")) {
+              looksActive = true;
+            }
+          }
+
+          if (looksActive) {
+            const nameEl = tile.querySelector("[data-self-name], [jscontroller] span, .zWGUib, .ZjFb7c");
+            const candidate = (nameEl?.textContent || "").trim();
+            if (
+              candidate &&
+              candidate.toLowerCase() !== botName.toLowerCase() &&
+              candidate.toLowerCase() !== "you" &&
+              candidate.toLowerCase() !== "anda"
+            ) {
+              activeSpeaker = candidate;
+              break;
+            }
+          }
+        }
+
+        return {
+          ended: ended || !leaveBtn,
+          participantCount,
+          activeSpeaker,
+        };
+      }, cfg.name);
+
+      if (state.ended) {
+        await shutdown("call_ended");
+        return;
+      }
+
+      if (state.activeSpeaker) {
+        const now = Date.now();
+        if (state.activeSpeaker !== lastSpeaker || now - lastSpeakerEmitAt > 2500) {
+          lastSpeaker = state.activeSpeaker;
+          lastSpeakerEmitAt = now;
+          emit({ event: "speaker", name: state.activeSpeaker });
+        }
+      }
+
+      if (state.participantCount > 0 && state.participantCount <= 1) {
+        if (!lonelySince) lonelySince = Date.now();
+        if (Date.now() - lonelySince >= cfg.lonelyTimeoutMs) {
+          await shutdown("lonely_room");
+          return;
+        }
+      } else {
+        lonelySince = null;
+      }
+
+      await sleep(500);
+    }
+
+    await shutdown("max_duration_reached");
+  } catch (err) {
+    emit({ event: "error", message: err?.message || String(err) });
+    await shutdown("exception");
+  }
+}
+
+main();

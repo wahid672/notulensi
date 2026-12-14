@@ -1,0 +1,22 @@
+# Binaries & build outputs
+/notulensi
+/notulensi.exe
+/data/
+/tmp/
+*.log
+
+# Environment
+.env
+.env.local
+
+# Node
+node_modules/
+web/dist/
+bot/node_modules/
+
+# Go embedded web dist assets (generated during build)
+internal/api/webdist/dist/assets/
+
+# IDE
+.vscode/
+.idea/
