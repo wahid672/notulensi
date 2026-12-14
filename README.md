@@ -31,6 +31,8 @@ Seluruh komponen berjalan dalam **1 image Docker** yang dibangun otomatis oleh G
    *(Jika repo bersifat private, aktifkan atau set visibility package di GitHub Packages ke Public, atau jalankan `docker login ghcr.io` di VPS).*
 
 ### 2. Siapkan di Server VPS
+Pastikan network eksternal `caddy_net` sudah ada (jika belum: `docker network create caddy_net`).
+
 Buat folder di VPS, salin `docker-compose.yml` dan buat `.env`:
 
 ```bash
@@ -40,20 +42,20 @@ cp .env.example .env
 
 Edit `.env` minimal pada bagian berikut:
 ```env
-APP_IMAGE=ghcr.io/<username-github-anda>/notulensi:latest
+APP_IMAGE=ghcr.io/wahid672/notulensi:latest
 POSTGRES_PASSWORD=ganti_password_postgres_yang_kuat
 JWT_SECRET=ganti_dengan_string_acak_minimal_32_karakter
 APP_BASE_URL=https://notulensi.domainanda.com
 GROQ_API_KEY=gsk_xxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
-Jalankan dengan Docker Compose:
+Tambahkan konfigurasi reverse proxy dari [Caddyfile.example](Caddyfile.example) ke `Caddyfile` Anda, lalu jalankan:
 ```bash
 docker compose pull
 docker compose up -d
 ```
 
-Akses aplikasi di `http://<IP-VPS>:8080` (atau arahkan reverse proxy seperti Nginx/Caddy dengan HTTPS ke port `8080`).
+Akses aplikasi melalui domain Caddy Anda (`https://notulensi.domainanda.com`).
 
 ---
 

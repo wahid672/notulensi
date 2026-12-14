@@ -1,0 +1,15 @@
+# Contoh blok konfigurasi untuk ditambahkan ke Caddyfile Anda
+# Pastikan container Caddy dan container `notulensi` sama-sama terhubung ke network `caddy_net`.
+# Jika network belum ada di VPS, buat sekali saja dengan:
+#   docker network create caddy_net
+
+notulensi.domainanda.com {
+    encode gzip zstd
+
+    # Mengizinkan upload rekaman audio/video hingga 500MB
+    request_body {
+        max_size 500MB
+    }
+
+    reverse_proxy notulensi:8080
+}
