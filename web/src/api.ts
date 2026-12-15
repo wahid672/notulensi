@@ -1,4 +1,5 @@
 import type {
+  BotLoginState,
   Capabilities,
   ChatMessage,
   Meeting,
@@ -79,6 +80,23 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ cookies_json: cookiesJson }),
     }),
+  startBotLogin: () =>
+    request<BotLoginState>("/api/me/bot-login/start", { method: "POST" }),
+  getBotLoginState: () =>
+    request<BotLoginState>("/api/me/bot-login/state"),
+  sendBotLoginInput: (payload: {
+    type: "click" | "type" | "key";
+    x?: number;
+    y?: number;
+    text?: string;
+    key?: string;
+  }) =>
+    request<{ ok: boolean }>("/api/me/bot-login/input", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  stopBotLogin: () =>
+    request<{ stopped: boolean }>("/api/me/bot-login/stop", { method: "POST" }),
   calendarAuthUrl: () => request<{ url: string }>("/api/calendar/auth-url"),
   calendarSync: () =>
     request<{ synced: number }>("/api/calendar/sync", { method: "POST" }),

@@ -22,6 +22,7 @@ import (
 	"github.com/notulensi/notulensi/internal/ai"
 	"github.com/notulensi/notulensi/internal/api/webdist"
 	"github.com/notulensi/notulensi/internal/auth"
+	"github.com/notulensi/notulensi/internal/bot"
 	"github.com/notulensi/notulensi/internal/calendar"
 	"github.com/notulensi/notulensi/internal/config"
 	"github.com/notulensi/notulensi/internal/db"
@@ -38,6 +39,7 @@ type Server struct {
 	ai        *ai.Client
 	calendar  *calendar.Service
 	processor *pipeline.Processor
+	loginMgr  *bot.LoginManager
 	log       *slog.Logger
 }
 
@@ -48,6 +50,7 @@ func NewServer(
 	aiClient *ai.Client,
 	cal *calendar.Service,
 	proc *pipeline.Processor,
+	loginMgr *bot.LoginManager,
 	log *slog.Logger,
 ) *Server {
 	return &Server{
@@ -57,6 +60,7 @@ func NewServer(
 		ai:        aiClient,
 		calendar:  cal,
 		processor: proc,
+		loginMgr:  loginMgr,
 		log:       log,
 	}
 }
@@ -81,6 +85,10 @@ func (s *Server) Router() http.Handler {
 			r.Get("/me", s.handleMe)
 			r.Put("/me/settings", s.handleUpdateSettings)
 			r.Put("/me/bot-session", s.handleUpdateBotSession)
+			r.Post("/me/bot-login/start", s.handleBotLoginStart)
+			r.Get("/me/bot-login/state", s.handleBotLoginState)
+			r.Post("/me/bot-login/input", s.handleBotLoginInput)
+			r.Post("/me/bot-login/stop", s.handleBotLoginStop)
 
 			r.Get("/calendar/auth-url", s.handleCalendarAuthURL)
 			r.Post("/calendar/sync", s.handleCalendarSync)
@@ -285,6 +293,40 @@ func (s *Server) handleUpdateBotSession(w http.ResponseWriter, r *http.Request) 
 	}
 	user, _ := s.store.GetUserByID(r.Context(), uid)
 	writeJSON(w, http.StatusOK, user)
+}
+
+func (s *Server) handleBotLoginStart(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	if err := s.loginMgr.Start(uid); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, s.loginMgr.State(uid))
+}
+
+func (s *Server) handleBotLoginState(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	writeJSON(w, http.StatusOK, s.loginMgr.State(uid))
+}
+
+func (s *Server) handleBotLoginInput(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	var req bot.LoginInput
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.loginMgr.SendInput(uid, req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleBotLoginStop(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	s.loginMgr.Stop(uid)
+	writeJSON(w, http.StatusOK, map[string]bool{"stopped": true})
 }
 
 func (s *Server) handleCalendarAuthURL(w http.ResponseWriter, r *http.Request) {

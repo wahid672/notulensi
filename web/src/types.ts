@@ -84,3 +84,11 @@ export interface SearchHit {
   content: string;
   score: number;
 }
+
+export interface BotLoginState {
+  active: boolean;
+  status: "idle" | "starting" | "ready" | "success" | "error";
+  url?: string;
+  image_b64?: string;
+  error?: string;
+}

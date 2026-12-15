@@ -12,6 +12,7 @@ import (
 
 	"github.com/notulensi/notulensi/internal/ai"
 	"github.com/notulensi/notulensi/internal/api"
+	"github.com/notulensi/notulensi/internal/bot"
 	"github.com/notulensi/notulensi/internal/calendar"
 	"github.com/notulensi/notulensi/internal/config"
 	"github.com/notulensi/notulensi/internal/db"
@@ -42,7 +43,8 @@ func main() {
 	aiClient := ai.NewClient(cfg, store)
 	calSvc := calendar.NewService(cfg, store, log)
 	proc := pipeline.NewProcessor(cfg, store, groqClient, aiClient, log)
-	srv := api.NewServer(cfg, store, groqClient, aiClient, calSvc, proc, log)
+	loginMgr := bot.NewLoginManager(cfg, store, log)
+	srv := api.NewServer(cfg, store, groqClient, aiClient, calSvc, proc, loginMgr, log)
 
 	go calSvc.StartSyncLoop(rootCtx)
 	go proc.StartAutoJoinLoop(rootCtx)
