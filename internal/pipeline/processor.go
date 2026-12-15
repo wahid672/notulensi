@@ -48,7 +48,9 @@ func (p *Processor) ProcessAudio(ctx context.Context, meetingID uuid.UUID, audio
 		return err
 	}
 
-	res, err := p.groq.TranscribeFile(ctx, user.GroqAPIKey, audioPath, meeting.Language)
+	userKeys := user.EffectiveGroqKeys()
+
+	res, err := p.groq.TranscribeFile(ctx, userKeys, audioPath, meeting.Language)
 	if err != nil {
 		return fmt.Errorf("transcription failed: %w", err)
 	}
@@ -63,7 +65,7 @@ func (p *Processor) ProcessAudio(ctx context.Context, meetingID uuid.UUID, audio
 		lang = meeting.Language
 	}
 
-	summary, err := p.ai.Summarize(ctx, user.GroqAPIKey, meeting.Title, lang, segments)
+	summary, err := p.ai.Summarize(ctx, userKeys, meeting.Title, lang, segments)
 	if err != nil {
 		p.log.Warn("ai summarize failed; saving fallback", "meeting_id", meetingID, "err", err)
 		summary = &db.MeetingSummary{

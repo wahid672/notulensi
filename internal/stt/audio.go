@@ -11,7 +11,10 @@ import (
 	"strings"
 )
 
-const maxGroqChunkBytes = 24 * 1024 * 1024 // 24 MB safe margin under Groq 25 MB free-tier cap
+const (
+	maxGroqChunkBytes       = 24 * 1024 * 1024 // 24 MB safe margin under Groq 25 MB upload limit
+	maxGroqChunkDurationSec = 720              // 12 minutes per chunk to stay safely under Groq 1800s ASPH limit
+)
 
 type AudioChunk struct {
 	Path      string
@@ -63,15 +66,16 @@ func ProbeDuration(ctx context.Context, path string) float64 {
 	return v
 }
 
-// PrepareChunks splits audio into <=24MB segments if needed for Groq Whisper upload.
+// PrepareChunks splits audio into <=24MB and <=12-minute segments for Groq Whisper.
 func PrepareChunks(ctx context.Context, audioPath string) ([]AudioChunk, func(), error) {
 	info, err := os.Stat(audioPath)
 	if err != nil {
 		return nil, func() {}, err
 	}
 
-	// If not already .ogg or > 24 MB, check whether splitting is required
-	if info.Size() <= maxGroqChunkBytes && strings.EqualFold(filepath.Ext(audioPath), ".ogg") {
+	dur := ProbeDuration(ctx, audioPath)
+	isOgg := strings.EqualFold(filepath.Ext(audioPath), ".ogg")
+	if isOgg && info.Size() <= maxGroqChunkBytes && (dur == 0 || dur <= maxGroqChunkDurationSec) {
 		return []AudioChunk{{Path: audioPath, OffsetSec: 0, Cleanup: false}}, func() {}, nil
 	}
 
@@ -82,26 +86,27 @@ func PrepareChunks(ctx context.Context, audioPath string) ([]AudioChunk, func(),
 	cleanupFn := func() { _ = os.RemoveAll(tmpDir) }
 
 	normalized := audioPath
-	if !strings.EqualFold(filepath.Ext(audioPath), ".ogg") {
+	if !isOgg {
 		normalized = filepath.Join(tmpDir, "normalized.ogg")
 		if err := NormalizeToOpus(ctx, audioPath, normalized); err != nil {
 			cleanupFn()
 			return nil, func() {}, err
 		}
-		nInfo, err := os.Stat(normalized)
-		if err == nil && nInfo.Size() <= maxGroqChunkBytes {
+		nInfo, statErr := os.Stat(normalized)
+		nDur := ProbeDuration(ctx, normalized)
+		if statErr == nil && nInfo.Size() <= maxGroqChunkBytes && (nDur == 0 || nDur <= maxGroqChunkDurationSec) {
 			return []AudioChunk{{Path: normalized, OffsetSec: 0, Cleanup: true}}, cleanupFn, nil
 		}
 	}
 
-	// Split into 20-minute Opus segments
+	// Split into 12-minute (720s) Opus segments so each chunk stays well under Groq's 1800s/hr ASPH limit
 	pattern := filepath.Join(tmpDir, "part_%03d.ogg")
 	cmd := exec.CommandContext(
 		ctx,
 		"ffmpeg", "-y",
 		"-i", normalized,
 		"-f", "segment",
-		"-segment_time", "1200",
+		"-segment_time", strconv.Itoa(maxGroqChunkDurationSec),
 		"-ac", "1",
 		"-ar", "16000",
 		"-c:a", "libopus",
@@ -129,11 +134,11 @@ func PrepareChunks(ctx context.Context, audioPath string) ([]AudioChunk, func(),
 			OffsetSec: offset,
 			Cleanup:   true,
 		})
-		dur := ProbeDuration(ctx, p)
-		if dur <= 0 {
-			dur = 1200
+		partDur := ProbeDuration(ctx, p)
+		if partDur <= 0 {
+			partDur = float64(maxGroqChunkDurationSec)
 		}
-		offset += dur
+		offset += partDur
 	}
 	return chunks, cleanupFn, nil
 }

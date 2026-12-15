@@ -81,14 +81,14 @@ func (s *Store) EnsureSuperAdmin(ctx context.Context, email, name, passwordHash 
 
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx, `
-		SELECT id, email, name, password_hash, role, is_active, preferred_language, groq_api_key, created_at, updated_at
+		SELECT id, email, name, password_hash, role, is_active, preferred_language, groq_api_key, groq_api_keys, created_at, updated_at
 		FROM users WHERE email = $1
 	`, strings.ToLower(strings.TrimSpace(email))))
 }
 
 func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx, `
-		SELECT id, email, name, password_hash, role, is_active, preferred_language, groq_api_key, created_at, updated_at
+		SELECT id, email, name, password_hash, role, is_active, preferred_language, groq_api_key, groq_api_keys, created_at, updated_at
 		FROM users WHERE id = $1
 	`, id))
 }
@@ -102,19 +102,83 @@ func (s *Store) UpdateUserSettings(ctx context.Context, userID uuid.UUID, name, 
 	return err
 }
 
+func (s *Store) AddUserGroqKey(ctx context.Context, userID uuid.UUID, label, rawKey string) error {
+	cleanKey := strings.TrimSpace(rawKey)
+	if cleanKey == "" {
+		return errors.New("API key tidak boleh kosong")
+	}
+	u, err := s.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	entries := append([]GroqKeyEntry{}, u.GroqAPIKeysRaw...)
+	for _, e := range entries {
+		if e.Key == cleanKey {
+			return errors.New("API key tersebut sudah terdaftar")
+		}
+	}
+	cleanLabel := strings.TrimSpace(label)
+	if cleanLabel == "" {
+		cleanLabel = fmt.Sprintf("Groq Key #%d", len(entries)+1)
+	}
+	entries = append(entries, GroqKeyEntry{
+		ID:    uuid.NewString(),
+		Label: cleanLabel,
+		Key:   cleanKey,
+	})
+	return s.saveGroqKeys(ctx, userID, entries)
+}
+
+func (s *Store) DeleteUserGroqKey(ctx context.Context, userID uuid.UUID, keyID string) error {
+	u, err := s.GetUserByID(ctx, userID)
+	if err != nil {
+		return err
+	}
+	var kept []GroqKeyEntry
+	for _, e := range u.GroqAPIKeysRaw {
+		if e.ID != keyID {
+			kept = append(kept, e)
+		}
+	}
+	return s.saveGroqKeys(ctx, userID, kept)
+}
+
 func (s *Store) UpdateUserGroqKey(ctx context.Context, userID uuid.UUID, groqAPIKey string) error {
-	_, err := s.pool.Exec(ctx, `
+	k := strings.TrimSpace(groqAPIKey)
+	if k == "" {
+		return s.saveGroqKeys(ctx, userID, nil)
+	}
+	return s.saveGroqKeys(ctx, userID, []GroqKeyEntry{{
+		ID:    uuid.NewString(),
+		Label: "Primary Key",
+		Key:   k,
+	}})
+}
+
+func (s *Store) saveGroqKeys(ctx context.Context, userID uuid.UUID, entries []GroqKeyEntry) error {
+	if entries == nil {
+		entries = []GroqKeyEntry{}
+	}
+	b, err := json.Marshal(entries)
+	if err != nil {
+		return err
+	}
+	firstKey := ""
+	if len(entries) > 0 {
+		firstKey = entries[0].Key
+	}
+	_, err = s.pool.Exec(ctx, `
 		UPDATE users
-		SET groq_api_key = $2, updated_at = NOW()
+		SET groq_api_key = $2, groq_api_keys = $3, updated_at = NOW()
 		WHERE id = $1
-	`, userID, strings.TrimSpace(groqAPIKey))
+	`, userID, firstKey, b)
 	return err
 }
 
 func (s *Store) ListUsersWithStats(ctx context.Context) ([]User, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT u.id, u.email, u.name, u.password_hash, u.role, u.is_active,
-		       u.preferred_language, u.groq_api_key, u.created_at, u.updated_at,
+		       u.preferred_language, u.groq_api_key, u.groq_api_keys, u.created_at, u.updated_at,
 		       COUNT(m.id)::int AS meeting_count
 		FROM users u
 		LEFT JOIN meetings m ON m.user_id = u.id
@@ -129,13 +193,14 @@ func (s *Store) ListUsersWithStats(ctx context.Context) ([]User, error) {
 	var out []User
 	for rows.Next() {
 		var u User
+		var keysBytes []byte
 		if err := rows.Scan(
 			&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.IsActive,
-			&u.PreferredLanguage, &u.GroqAPIKey, &u.CreatedAt, &u.UpdatedAt, &u.MeetingCount,
+			&u.PreferredLanguage, &u.GroqAPIKey, &keysBytes, &u.CreatedAt, &u.UpdatedAt, &u.MeetingCount,
 		); err != nil {
 			return nil, err
 		}
-		decorateUser(&u)
+		decorateUser(&u, keysBytes)
 		out = append(out, u)
 	}
 	return out, rows.Err()
@@ -188,9 +253,10 @@ type rowScanner interface {
 
 func (s *Store) scanUser(row rowScanner) (*User, error) {
 	var u User
+	var keysBytes []byte
 	err := row.Scan(
 		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.IsActive,
-		&u.PreferredLanguage, &u.GroqAPIKey, &u.CreatedAt, &u.UpdatedAt,
+		&u.PreferredLanguage, &u.GroqAPIKey, &keysBytes, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
@@ -198,19 +264,44 @@ func (s *Store) scanUser(row rowScanner) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
-	decorateUser(&u)
+	decorateUser(&u, keysBytes)
 	return &u, nil
 }
 
-func decorateUser(u *User) {
-	k := strings.TrimSpace(u.GroqAPIKey)
-	u.GroqKeySet = k != ""
-	if k != "" {
-		if len(k) > 8 {
-			u.GroqKeyMask = k[:4] + "••••" + k[len(k)-4:]
-		} else {
-			u.GroqKeyMask = "••••"
+func maskKey(k string) string {
+	if len(k) > 8 {
+		return k[:4] + "••••" + k[len(k)-4:]
+	}
+	return "••••"
+}
+
+func decorateUser(u *User, keysBytes []byte) {
+	var raw []GroqKeyEntry
+	if len(keysBytes) > 0 {
+		_ = json.Unmarshal(keysBytes, &raw)
+	}
+	if len(raw) == 0 && strings.TrimSpace(u.GroqAPIKey) != "" {
+		raw = []GroqKeyEntry{{
+			ID:    u.ID.String(),
+			Label: "Primary Key",
+			Key:   strings.TrimSpace(u.GroqAPIKey),
+		}}
+	}
+	u.GroqAPIKeysRaw = raw
+	u.GroqKeys = make([]GroqKeyEntry, 0, len(raw))
+	for _, e := range raw {
+		if strings.TrimSpace(e.Key) == "" {
+			continue
 		}
+		u.GroqKeys = append(u.GroqKeys, GroqKeyEntry{
+			ID:    e.ID,
+			Label: e.Label,
+			Mask:  maskKey(e.Key),
+		})
+	}
+	u.GroqKeySet = len(u.GroqKeys) > 0
+	if u.GroqKeySet {
+		u.GroqKeyMask = u.GroqKeys[0].Mask
 	}
 }
 
@@ -575,46 +666,128 @@ func (s *Store) ListRecentMeetingOverviews(ctx context.Context, userID uuid.UUID
 	return out, rows.Err()
 }
 
-// --- Chat Messages ---
+// --- Chat Sessions & Messages ---
 
-func (s *Store) AppendChatMessage(ctx context.Context, userID uuid.UUID, meetingID *uuid.UUID, role, content string) (*ChatMessage, error) {
-	msg := &ChatMessage{
+func (s *Store) CreateChatSession(ctx context.Context, userID uuid.UUID, meetingID *uuid.UUID, title string) (*ChatSession, error) {
+	cleanTitle := strings.TrimSpace(title)
+	if cleanTitle == "" {
+		cleanTitle = "Percakapan Baru"
+	}
+	sess := &ChatSession{
+		ID:        uuid.New(),
 		UserID:    userID,
 		MeetingID: meetingID,
-		Role:      role,
-		Content:   content,
+		Title:     cleanTitle,
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO chat_messages (user_id, meeting_id, role, content)
+		INSERT INTO chat_sessions (id, user_id, meeting_id, title)
 		VALUES ($1, $2, $3, $4)
-		RETURNING id, created_at
-	`, userID, meetingID, role, content).Scan(&msg.ID, &msg.CreatedAt)
-	return msg, err
+		RETURNING created_at, updated_at
+	`, sess.ID, sess.UserID, sess.MeetingID, sess.Title).Scan(&sess.CreatedAt, &sess.UpdatedAt)
+	return sess, err
 }
 
-func (s *Store) ListChatMessages(ctx context.Context, userID uuid.UUID, meetingID *uuid.UUID, limit int) ([]ChatMessage, error) {
-	if limit <= 0 {
-		limit = 40
-	}
+func (s *Store) ListChatSessions(ctx context.Context, userID uuid.UUID, meetingID *uuid.UUID) ([]ChatSession, error) {
 	var rows pgx.Rows
 	var err error
 	if meetingID != nil {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, user_id, meeting_id, role, content, created_at
-			FROM chat_messages
+			SELECT id, user_id, meeting_id, title, created_at, updated_at
+			FROM chat_sessions
 			WHERE user_id = $1 AND meeting_id = $2
-			ORDER BY id ASC
-			LIMIT $3
-		`, userID, *meetingID, limit)
+			ORDER BY updated_at DESC
+			LIMIT 50
+		`, userID, *meetingID)
 	} else {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, user_id, meeting_id, role, content, created_at
-			FROM chat_messages
+			SELECT id, user_id, meeting_id, title, created_at, updated_at
+			FROM chat_sessions
 			WHERE user_id = $1 AND meeting_id IS NULL
-			ORDER BY id ASC
-			LIMIT $2
-		`, userID, limit)
+			ORDER BY updated_at DESC
+			LIMIT 50
+		`, userID)
 	}
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []ChatSession
+	for rows.Next() {
+		var cs ChatSession
+		if err := rows.Scan(&cs.ID, &cs.UserID, &cs.MeetingID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, cs)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetChatSession(ctx context.Context, userID, sessionID uuid.UUID) (*ChatSession, error) {
+	var cs ChatSession
+	err := s.pool.QueryRow(ctx, `
+		SELECT id, user_id, meeting_id, title, created_at, updated_at
+		FROM chat_sessions
+		WHERE id = $1 AND user_id = $2
+	`, sessionID, userID).Scan(&cs.ID, &cs.UserID, &cs.MeetingID, &cs.Title, &cs.CreatedAt, &cs.UpdatedAt)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &cs, err
+}
+
+func (s *Store) UpdateChatSessionTitle(ctx context.Context, userID, sessionID uuid.UUID, title string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE chat_sessions SET title = $3, updated_at = NOW()
+		WHERE id = $1 AND user_id = $2
+	`, sessionID, userID, strings.TrimSpace(title))
+	return err
+}
+
+func (s *Store) DeleteChatSession(ctx context.Context, userID, sessionID uuid.UUID) error {
+	_, err := s.pool.Exec(ctx, `DELETE FROM chat_sessions WHERE id = $1 AND user_id = $2`, sessionID, userID)
+	return err
+}
+
+func (s *Store) DeleteAllChatSessions(ctx context.Context, userID uuid.UUID, meetingID *uuid.UUID) error {
+	if meetingID != nil {
+		_, err := s.pool.Exec(ctx, `DELETE FROM chat_sessions WHERE user_id = $1 AND meeting_id = $2`, userID, *meetingID)
+		return err
+	}
+	_, err := s.pool.Exec(ctx, `DELETE FROM chat_sessions WHERE user_id = $1 AND meeting_id IS NULL`, userID)
+	return err
+}
+
+func (s *Store) AppendChatMessage(ctx context.Context, userID uuid.UUID, meetingID, sessionID *uuid.UUID, role, content string) (*ChatMessage, error) {
+	msg := &ChatMessage{
+		UserID:    userID,
+		MeetingID: meetingID,
+		SessionID: sessionID,
+		Role:      role,
+		Content:   content,
+	}
+	err := s.pool.QueryRow(ctx, `
+		INSERT INTO chat_messages (user_id, meeting_id, session_id, role, content)
+		VALUES ($1, $2, $3, $4, $5)
+		RETURNING id, created_at
+	`, userID, meetingID, sessionID, role, content).Scan(&msg.ID, &msg.CreatedAt)
+	if err == nil && sessionID != nil {
+		_, _ = s.pool.Exec(ctx, `UPDATE chat_sessions SET updated_at = NOW() WHERE id = $1`, *sessionID)
+	}
+	return msg, err
+}
+
+func (s *Store) ListChatMessagesBySession(ctx context.Context, userID, sessionID uuid.UUID, limit int) ([]ChatMessage, error) {
+	if limit <= 0 {
+		limit = 50
+	}
+	rows, err := s.pool.Query(ctx, `
+		SELECT id, user_id, meeting_id, session_id, role, content, created_at
+		FROM chat_messages
+		WHERE user_id = $1 AND session_id = $2
+		ORDER BY id ASC
+		LIMIT $3
+	`, userID, sessionID, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -623,7 +796,7 @@ func (s *Store) ListChatMessages(ctx context.Context, userID uuid.UUID, meetingI
 	var out []ChatMessage
 	for rows.Next() {
 		var m ChatMessage
-		if err := rows.Scan(&m.ID, &m.UserID, &m.MeetingID, &m.Role, &m.Content, &m.CreatedAt); err != nil {
+		if err := rows.Scan(&m.ID, &m.UserID, &m.MeetingID, &m.SessionID, &m.Role, &m.Content, &m.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, m)

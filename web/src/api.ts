@@ -2,6 +2,7 @@ import type {
   Capabilities,
   CaptchaChallenge,
   ChatMessage,
+  ChatSession,
   Meeting,
   SearchHit,
   TranscriptSegment,
@@ -87,6 +88,15 @@ export const api = {
       method: "PUT",
       body: JSON.stringify({ groq_api_key: groqApiKey }),
     }),
+  addGroqKeys: (label: string, groqApiKey: string) =>
+    request<User>("/api/me/groq-keys", {
+      method: "POST",
+      body: JSON.stringify({ label, groq_api_key: groqApiKey }),
+    }),
+  deleteGroqKey: (keyId: string) =>
+    request<User>(`/api/me/groq-keys/${encodeURIComponent(keyId)}`, {
+      method: "DELETE",
+    }),
 
   listMeetings: (q = "") =>
     request<Meeting[]>(
@@ -122,19 +132,45 @@ export const api = {
   audioUrl: (id: string) =>
     `/api/meetings/${id}/audio?token=${encodeURIComponent(getToken())}`,
 
-  listMeetingChat: (id: string) =>
-    request<ChatMessage[]>(`/api/meetings/${id}/chat`),
-  askMeeting: (id: string, question: string) =>
-    request<ChatMessage>(`/api/meetings/${id}/chat`, {
+  listMeetingChatSessions: (id: string) =>
+    request<ChatSession[]>(`/api/meetings/${id}/chat/sessions`),
+  createMeetingChatSession: (id: string) =>
+    request<ChatSession>(`/api/meetings/${id}/chat/sessions`, { method: "POST" }),
+  deleteMeetingChatSession: (id: string, sessionId: string) =>
+    request<{ deleted: boolean }>(`/api/meetings/${id}/chat/sessions/${sessionId}`, {
+      method: "DELETE",
+    }),
+  deleteAllMeetingChatSessions: (id: string) =>
+    request<{ deleted: boolean }>(`/api/meetings/${id}/chat/sessions`, {
+      method: "DELETE",
+    }),
+  listMeetingChat: (id: string, sessionId?: string) =>
+    request<ChatMessage[]>(
+      `/api/meetings/${id}/chat${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`
+    ),
+  askMeeting: (id: string, question: string, sessionId?: string) =>
+    request<{ session: ChatSession; message: ChatMessage }>(`/api/meetings/${id}/chat`, {
       method: "POST",
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, session_id: sessionId || "" }),
     }),
 
-  listGlobalChat: () => request<ChatMessage[]>("/api/chat"),
-  askGlobal: (question: string) =>
-    request<{ message: ChatMessage; sources: SearchHit[] }>("/api/chat", {
+  listGlobalChatSessions: () => request<ChatSession[]>("/api/chat/sessions"),
+  createGlobalChatSession: () =>
+    request<ChatSession>("/api/chat/sessions", { method: "POST" }),
+  deleteGlobalChatSession: (sessionId: string) =>
+    request<{ deleted: boolean }>(`/api/chat/sessions/${sessionId}`, {
+      method: "DELETE",
+    }),
+  deleteAllGlobalChatSessions: () =>
+    request<{ deleted: boolean }>("/api/chat/sessions", { method: "DELETE" }),
+  listGlobalChat: (sessionId?: string) =>
+    request<ChatMessage[]>(
+      `/api/chat${sessionId ? `?session_id=${encodeURIComponent(sessionId)}` : ""}`
+    ),
+  askGlobal: (question: string, sessionId?: string) =>
+    request<{ session: ChatSession; message: ChatMessage; sources: SearchHit[] }>("/api/chat", {
       method: "POST",
-      body: JSON.stringify({ question }),
+      body: JSON.stringify({ question, session_id: sessionId || "" }),
     }),
   search: (q: string) =>
     request<SearchHit[]>(`/api/search?q=${encodeURIComponent(q)}`),

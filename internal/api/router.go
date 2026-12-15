@@ -85,6 +85,8 @@ func (s *Server) Router() http.Handler {
 			r.Get("/me", s.handleMe)
 			r.Put("/me/settings", s.handleUpdateSettings)
 			r.Put("/me/groq-key", s.handleUpdateGroqKey)
+			r.Post("/me/groq-keys", s.handleAddGroqKeys)
+			r.Delete("/me/groq-keys/{keyId}", s.handleDeleteGroqKey)
 
 			r.Get("/meetings", s.handleListMeetings)
 			r.Post("/meetings/upload", s.handleUploadMeeting)
@@ -93,9 +95,17 @@ func (s *Server) Router() http.Handler {
 			r.Delete("/meetings/{id}", s.handleDeleteMeeting)
 			r.Post("/meetings/{id}/reprocess", s.handleReprocessMeeting)
 			r.Get("/meetings/{id}/audio", s.handleGetAudio)
+			r.Get("/meetings/{id}/chat/sessions", s.handleListMeetingChatSessions)
+			r.Post("/meetings/{id}/chat/sessions", s.handleCreateMeetingChatSession)
+			r.Delete("/meetings/{id}/chat/sessions", s.handleDeleteAllMeetingChatSessions)
+			r.Delete("/meetings/{id}/chat/sessions/{sessionId}", s.handleDeleteChatSession)
 			r.Get("/meetings/{id}/chat", s.handleListMeetingChat)
 			r.Post("/meetings/{id}/chat", s.handleAskMeeting)
 
+			r.Get("/chat/sessions", s.handleListGlobalChatSessions)
+			r.Post("/chat/sessions", s.handleCreateGlobalChatSession)
+			r.Delete("/chat/sessions", s.handleDeleteAllGlobalChatSessions)
+			r.Delete("/chat/sessions/{sessionId}", s.handleDeleteChatSession)
 			r.Get("/chat", s.handleListGlobalChat)
 			r.Post("/chat", s.handleAskGlobal)
 			r.Get("/search", s.handleSearch)
@@ -409,6 +419,59 @@ func (s *Server) handleUpdateGroqKey(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.store.UpdateUserGroqKey(r.Context(), uid, strings.TrimSpace(req.GroqAPIKey)); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	user, _ := s.store.GetUserByID(r.Context(), uid)
+	writeJSON(w, http.StatusOK, user)
+}
+
+func (s *Server) handleAddGroqKeys(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	var req struct {
+		Label      string `json:"label"`
+		GroqAPIKey string `json:"groq_api_key"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	rawLines := strings.FieldsFunc(req.GroqAPIKey, func(r rune) bool {
+		return r == '\n' || r == '\r' || r == ','
+	})
+	added := 0
+	var lastErr error
+	for i, line := range rawLines {
+		k := strings.TrimSpace(line)
+		if k == "" {
+			continue
+		}
+		lbl := strings.TrimSpace(req.Label)
+		if lbl != "" && len(rawLines) > 1 {
+			lbl = fmt.Sprintf("%s #%d", lbl, i+1)
+		}
+		if err := s.store.AddUserGroqKey(r.Context(), uid, lbl, k); err != nil {
+			lastErr = err
+		} else {
+			added++
+		}
+	}
+	if added == 0 {
+		msg := "masukkan minimal 1 Groq API key"
+		if lastErr != nil {
+			msg = lastErr.Error()
+		}
+		writeError(w, http.StatusBadRequest, msg)
+		return
+	}
+	user, _ := s.store.GetUserByID(r.Context(), uid)
+	writeJSON(w, http.StatusOK, user)
+}
+
+func (s *Server) handleDeleteGroqKey(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	keyID := chi.URLParam(r, "keyId")
+	if err := s.store.DeleteUserGroqKey(r.Context(), uid, keyID); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -784,6 +847,119 @@ func (s *Server) handleGetAudio(w http.ResponseWriter, r *http.Request) {
 	http.ServeFile(w, r, m.AudioPath)
 }
 
+func (s *Server) handleListMeetingChatSessions(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	sessions, err := s.store.ListChatSessions(r.Context(), uid, &id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sessions == nil {
+		sessions = []db.ChatSession{}
+	}
+	writeJSON(w, http.StatusOK, sessions)
+}
+
+func (s *Server) handleCreateMeetingChatSession(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	if _, err := s.store.GetMeeting(r.Context(), uid, id); err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	sess, err := s.store.CreateChatSession(r.Context(), uid, &id, "Percakapan Baru")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleDeleteAllMeetingChatSessions(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	if err := s.store.DeleteAllChatSessions(r.Context(), uid, &id); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleListGlobalChatSessions(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	sessions, err := s.store.ListChatSessions(r.Context(), uid, nil)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	if sessions == nil {
+		sessions = []db.ChatSession{}
+	}
+	writeJSON(w, http.StatusOK, sessions)
+}
+
+func (s *Server) handleCreateGlobalChatSession(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	sess, err := s.store.CreateChatSession(r.Context(), uid, nil, "Percakapan Baru")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusCreated, sess)
+}
+
+func (s *Server) handleDeleteAllGlobalChatSessions(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	if err := s.store.DeleteAllChatSessions(r.Context(), uid, nil); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) handleDeleteChatSession(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	sid, err := uuid.Parse(chi.URLParam(r, "sessionId"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid session id")
+		return
+	}
+	if err := s.store.DeleteChatSession(r.Context(), uid, sid); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+func (s *Server) resolveSession(ctx context.Context, uid uuid.UUID, meetingID *uuid.UUID, rawSessionID, fallbackTitle string) (*db.ChatSession, error) {
+	if strings.TrimSpace(rawSessionID) != "" {
+		sid, err := uuid.Parse(strings.TrimSpace(rawSessionID))
+		if err == nil {
+			if sess, err := s.store.GetChatSession(ctx, uid, sid); err == nil {
+				return sess, nil
+			}
+		}
+	}
+	title := strings.TrimSpace(fallbackTitle)
+	if len(title) > 48 {
+		title = title[:48] + "..."
+	}
+	return s.store.CreateChatSession(ctx, uid, meetingID, title)
+}
+
 func (s *Server) handleListMeetingChat(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
@@ -795,7 +971,24 @@ func (s *Server) handleListMeetingChat(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusNotFound, "meeting not found")
 		return
 	}
-	msgs, err := s.store.ListChatMessages(r.Context(), uid, &id, 50)
+	rawSid := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	var sid uuid.UUID
+	if rawSid != "" {
+		sid, err = uuid.Parse(rawSid)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid session_id")
+			return
+		}
+	} else {
+		sessions, _ := s.store.ListChatSessions(r.Context(), uid, &id)
+		if len(sessions) == 0 {
+			writeJSON(w, http.StatusOK, []db.ChatMessage{})
+			return
+		}
+		sid = sessions[0].ID
+	}
+
+	msgs, err := s.store.ListChatMessagesBySession(r.Context(), uid, sid, 60)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -824,31 +1017,69 @@ func (s *Server) handleAskMeeting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Question string `json:"question"`
+		Question  string `json:"question"`
+		SessionID string `json:"session_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Question) == "" {
 		writeError(w, http.StatusBadRequest, "question is required")
 		return
 	}
+	q := strings.TrimSpace(req.Question)
 
-	history, _ := s.store.ListChatMessages(r.Context(), uid, &id, 20)
+	sess, err := s.resolveSession(r.Context(), uid, &id, req.SessionID, q)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	history, _ := s.store.ListChatMessagesBySession(r.Context(), uid, sess.ID, 20)
 	segments, _ := s.store.ListTranscriptSegments(r.Context(), id)
 
-	answer, err := s.ai.AskMeeting(r.Context(), user.GroqAPIKey, m, segments, history, strings.TrimSpace(req.Question))
+	answer, err := s.ai.AskMeeting(r.Context(), user.EffectiveGroqKeys(), m, segments, history, q)
 	if err != nil {
 		s.log.Error("ask meeting failed", "meeting_id", id, "err", err)
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 
-	_, _ = s.store.AppendChatMessage(r.Context(), uid, &id, "user", strings.TrimSpace(req.Question))
-	assistantMsg, _ := s.store.AppendChatMessage(r.Context(), uid, &id, "assistant", answer)
-	writeJSON(w, http.StatusOK, assistantMsg)
+	if len(history) == 0 && sess.Title == "Percakapan Baru" {
+		newTitle := q
+		if len(newTitle) > 48 {
+			newTitle = newTitle[:48] + "..."
+		}
+		_ = s.store.UpdateChatSessionTitle(r.Context(), uid, sess.ID, newTitle)
+		sess.Title = newTitle
+	}
+
+	_, _ = s.store.AppendChatMessage(r.Context(), uid, &id, &sess.ID, "user", q)
+	assistantMsg, _ := s.store.AppendChatMessage(r.Context(), uid, &id, &sess.ID, "assistant", answer)
+	writeJSON(w, http.StatusOK, map[string]any{
+		"session": sess,
+		"message": assistantMsg,
+	})
 }
 
 func (s *Server) handleListGlobalChat(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
-	msgs, err := s.store.ListChatMessages(r.Context(), uid, nil, 50)
+	rawSid := strings.TrimSpace(r.URL.Query().Get("session_id"))
+	var sid uuid.UUID
+	var err error
+	if rawSid != "" {
+		sid, err = uuid.Parse(rawSid)
+		if err != nil {
+			writeError(w, http.StatusBadRequest, "invalid session_id")
+			return
+		}
+	} else {
+		sessions, _ := s.store.ListChatSessions(r.Context(), uid, nil)
+		if len(sessions) == 0 {
+			writeJSON(w, http.StatusOK, []db.ChatMessage{})
+			return
+		}
+		sid = sessions[0].ID
+	}
+
+	msgs, err := s.store.ListChatMessagesBySession(r.Context(), uid, sid, 60)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
@@ -867,22 +1098,42 @@ func (s *Server) handleAskGlobal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var req struct {
-		Question string `json:"question"`
+		Question  string `json:"question"`
+		SessionID string `json:"session_id"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || strings.TrimSpace(req.Question) == "" {
 		writeError(w, http.StatusBadRequest, "question is required")
 		return
 	}
-	history, _ := s.store.ListChatMessages(r.Context(), uid, nil, 20)
-	answer, hits, err := s.ai.AskGlobal(r.Context(), user.GroqAPIKey, uid, history, strings.TrimSpace(req.Question))
+	q := strings.TrimSpace(req.Question)
+
+	sess, err := s.resolveSession(r.Context(), uid, nil, req.SessionID, q)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+
+	history, _ := s.store.ListChatMessagesBySession(r.Context(), uid, sess.ID, 20)
+	answer, hits, err := s.ai.AskGlobal(r.Context(), user.EffectiveGroqKeys(), uid, history, q)
 	if err != nil {
 		s.log.Error("ask global failed", "user_id", uid, "err", err)
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
-	_, _ = s.store.AppendChatMessage(r.Context(), uid, nil, "user", strings.TrimSpace(req.Question))
-	assistantMsg, _ := s.store.AppendChatMessage(r.Context(), uid, nil, "assistant", answer)
+
+	if len(history) == 0 && sess.Title == "Percakapan Baru" {
+		newTitle := q
+		if len(newTitle) > 48 {
+			newTitle = newTitle[:48] + "..."
+		}
+		_ = s.store.UpdateChatSessionTitle(r.Context(), uid, sess.ID, newTitle)
+		sess.Title = newTitle
+	}
+
+	_, _ = s.store.AppendChatMessage(r.Context(), uid, nil, &sess.ID, "user", q)
+	assistantMsg, _ := s.store.AppendChatMessage(r.Context(), uid, nil, &sess.ID, "assistant", answer)
 	writeJSON(w, http.StatusOK, map[string]any{
+		"session": sess,
 		"message": assistantMsg,
 		"sources": hits,
 	})

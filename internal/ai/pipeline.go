@@ -14,6 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/notulensi/notulensi/internal/config"
 	"github.com/notulensi/notulensi/internal/db"
+	"github.com/notulensi/notulensi/internal/groqkeys"
 )
 
 type ChatMessage struct {
@@ -41,22 +42,19 @@ func (c *Client) Configured() bool {
 	return c.cfg.LLMAPIKey != ""
 }
 
-func (c *Client) resolveKey(apiKeyOverride string) string {
-	if k := strings.TrimSpace(apiKeyOverride); k != "" {
-		return k
-	}
-	return c.cfg.LLMAPIKey
+func (c *Client) resolveKeys(userKeys []string) []string {
+	return groqkeys.Merge(userKeys, c.cfg.LLMAPIKey)
 }
 
 // Summarize produces structured notes (overview, key points, decisions, action items, topics).
-func (c *Client) Summarize(ctx context.Context, apiKeyOverride, title, language string, segments []db.TranscriptSegment) (*db.MeetingSummary, error) {
+func (c *Client) Summarize(ctx context.Context, userKeys []string, title, language string, segments []db.TranscriptSegment) (*db.MeetingSummary, error) {
 	if len(segments) == 0 {
 		return &db.MeetingSummary{
 			Overview: "No speech detected in the recording.",
 		}, nil
 	}
-	key := c.resolveKey(apiKeyOverride)
-	if key == "" {
+	keys := c.resolveKeys(userKeys)
+	if len(keys) == 0 {
 		return &db.MeetingSummary{
 			Overview: "Transcript completed. Configure your Groq API Key in Settings to enable AI summaries.",
 		}, nil
@@ -85,7 +83,7 @@ Only include facts explicitly grounded in the transcript.`, langHint)
 
 	userPrompt := fmt.Sprintf("Meeting Title: %s\n\nTranscript:\n%s", title, transcriptText)
 
-	raw, err := c.chatCompletion(ctx, key, []ChatMessage{
+	raw, err := c.chatCompletionWithRotation(ctx, keys, []ChatMessage{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: userPrompt},
 	}, true)
@@ -156,9 +154,9 @@ func (c *Client) BuildAndStoreChunks(ctx context.Context, userID, meetingID uuid
 }
 
 // AskMeeting answers a user question grounded in a single meeting's transcript & summary.
-func (c *Client) AskMeeting(ctx context.Context, apiKeyOverride string, meeting *db.Meeting, segments []db.TranscriptSegment, history []db.ChatMessage, question string) (string, error) {
-	key := c.resolveKey(apiKeyOverride)
-	if key == "" {
+func (c *Client) AskMeeting(ctx context.Context, userKeys []string, meeting *db.Meeting, segments []db.TranscriptSegment, history []db.ChatMessage, question string) (string, error) {
+	keys := c.resolveKeys(userKeys)
+	if len(keys) == 0 {
 		return "", errors.New("Groq API key is not configured (please add your Groq API Key in Settings)")
 	}
 
@@ -205,13 +203,13 @@ Transcript:
 	}
 	msgs = append(msgs, ChatMessage{Role: "user", Content: question})
 
-	return c.chatCompletion(ctx, key, msgs, false)
+	return c.chatCompletionWithRotation(ctx, keys, msgs, false)
 }
 
 // AskGlobal searches across all user's meetings (pgvector if configured + Postgres FTS + recent overviews).
-func (c *Client) AskGlobal(ctx context.Context, apiKeyOverride string, userID uuid.UUID, history []db.ChatMessage, question string) (string, []db.SearchHit, error) {
-	key := c.resolveKey(apiKeyOverride)
-	if key == "" {
+func (c *Client) AskGlobal(ctx context.Context, userKeys []string, userID uuid.UUID, history []db.ChatMessage, question string) (string, []db.SearchHit, error) {
+	keys := c.resolveKeys(userKeys)
+	if len(keys) == 0 {
 		return "", nil, errors.New("Groq API key is not configured (please add your Groq API Key in Settings)")
 	}
 
@@ -279,11 +277,30 @@ If the records do not contain enough information, state that honestly. Reply in 
 	}
 	msgs = append(msgs, ChatMessage{Role: "user", Content: question})
 
-	answer, err := c.chatCompletion(ctx, key, msgs, false)
+	answer, err := c.chatCompletionWithRotation(ctx, keys, msgs, false)
 	return answer, hits, err
 }
 
-func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []ChatMessage, jsonMode bool) (string, error) {
+func (c *Client) chatCompletionWithRotation(ctx context.Context, candidates []string, messages []ChatMessage, jsonMode bool) (string, error) {
+	ordered := groqkeys.DefaultPool.Order(candidates)
+	var lastErr error
+	for _, key := range ordered {
+		ans, rotate, err := c.chatCompletion(ctx, key, messages, jsonMode)
+		if err == nil {
+			groqkeys.DefaultPool.ClearCooldown(key)
+			return ans, nil
+		}
+		lastErr = err
+		if rotate {
+			groqkeys.DefaultPool.MarkCooldown(key, 5*time.Minute)
+			continue
+		}
+		return "", err
+	}
+	return "", fmt.Errorf("semua Groq API key (%d) mencapai limit/gagal: %w", len(ordered), lastErr)
+}
+
+func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []ChatMessage, jsonMode bool) (string, bool, error) {
 	payload := map[string]any{
 		"model":       c.cfg.LLMModel,
 		"messages":    messages,
@@ -294,25 +311,25 @@ func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []C
 	}
 	rawBody, err := json.Marshal(payload)
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.LLMBaseURL+"/chat/completions", bytes.NewReader(rawBody))
 	if err != nil {
-		return "", err
+		return "", false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 4<<20))
 	if err != nil {
-		return "", err
+		return "", true, err
 	}
 
 	// Fallback if provider rejects response_format json_object
@@ -324,7 +341,7 @@ func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []C
 		req2.Header.Set("Content-Type", "application/json")
 		resp2, err2 := c.httpClient.Do(req2)
 		if err2 != nil {
-			return "", err2
+			return "", true, err2
 		}
 		defer resp2.Body.Close()
 		respBytes, _ = io.ReadAll(io.LimitReader(resp2.Body, 4<<20))
@@ -336,7 +353,11 @@ func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []C
 		if len(msg) > 500 {
 			msg = msg[:500] + "..."
 		}
-		return "", fmt.Errorf("llm status %d: %s", resp.StatusCode, msg)
+		rotate := resp.StatusCode == http.StatusTooManyRequests ||
+			resp.StatusCode == http.StatusRequestEntityTooLarge ||
+			resp.StatusCode == http.StatusUnauthorized ||
+			resp.StatusCode == http.StatusForbidden
+		return "", rotate, fmt.Errorf("llm status %d: %s", resp.StatusCode, msg)
 	}
 
 	var parsed struct {
@@ -347,12 +368,12 @@ func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []C
 		} `json:"choices"`
 	}
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return "", err
+		return "", false, err
 	}
 	if len(parsed.Choices) == 0 {
-		return "", errors.New("llm returned empty choices")
+		return "", false, errors.New("llm returned empty choices")
 	}
-	return strings.TrimSpace(parsed.Choices[0].Message.Content), nil
+	return strings.TrimSpace(parsed.Choices[0].Message.Content), false, nil
 }
 
 func (c *Client) embedText(ctx context.Context, text string) ([]float32, error) {

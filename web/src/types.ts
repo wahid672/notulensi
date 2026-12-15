@@ -1,3 +1,9 @@
+export interface GroqKeyEntry {
+  id: string;
+  label: string;
+  mask: string;
+}
+
 export interface User {
   id: string;
   email: string;
@@ -5,6 +11,7 @@ export interface User {
   role: "superadmin" | "user";
   is_active: boolean;
   preferred_language: string;
+  groq_keys: GroqKeyEntry[];
   groq_key_set: boolean;
   groq_key_mask?: string;
   meeting_count?: number;
@@ -60,8 +67,17 @@ export interface TranscriptSegment {
   text: string;
 }
 
+export interface ChatSession {
+  id: string;
+  meeting_id?: string;
+  title: string;
+  created_at: string;
+  updated_at: string;
+}
+
 export interface ChatMessage {
   id: number;
+  session_id?: string;
   role: "user" | "assistant";
   content: string;
   created_at: string;

@@ -14,6 +14,8 @@ import (
 	"strconv"
 	"strings"
 	"time"
+
+	"github.com/notulensi/notulensi/internal/groqkeys"
 )
 
 type Segment struct {
@@ -30,20 +32,20 @@ type TranscriptionResult struct {
 }
 
 type GroqClient struct {
-	apiKey     string
-	model      string
-	httpClient *http.Client
-	endpoint   string
+	fallbackKey string
+	model       string
+	httpClient  *http.Client
+	endpoint    string
 }
 
-func NewGroqClient(apiKey, model string) *GroqClient {
+func NewGroqClient(fallbackKey, model string) *GroqClient {
 	if model == "" {
 		model = "whisper-large-v3-turbo"
 	}
 	return &GroqClient{
-		apiKey:   strings.TrimSpace(apiKey),
-		model:    model,
-		endpoint: "https://api.groq.com/openai/v1/audio/transcriptions",
+		fallbackKey: strings.TrimSpace(fallbackKey),
+		model:       model,
+		endpoint:    "https://api.groq.com/openai/v1/audio/transcriptions",
 		httpClient: &http.Client{
 			Timeout: 5 * time.Minute,
 		},
@@ -51,18 +53,15 @@ func NewGroqClient(apiKey, model string) *GroqClient {
 }
 
 func (c *GroqClient) Configured() bool {
-	return c.apiKey != ""
+	return c.fallbackKey != ""
 }
 
-// TranscribeFile splits oversized audio if needed and transcribes via Groq Whisper API.
-// If apiKeyOverride is non-empty, it takes precedence over the server fallback key.
-func (c *GroqClient) TranscribeFile(ctx context.Context, apiKeyOverride, audioPath, language string) (*TranscriptionResult, error) {
-	key := strings.TrimSpace(apiKeyOverride)
-	if key == "" {
-		key = c.apiKey
-	}
-	if key == "" {
-		return nil, errors.New("Groq API key is not configured (set your Groq API Key in Settings)")
+// TranscribeFile splits oversized/long audio into <=12-minute chunks and transcribes via Groq Whisper,
+// automatically rotating across all provided API keys if any key hits 429/413/401 limits.
+func (c *GroqClient) TranscribeFile(ctx context.Context, userKeys []string, audioPath, language string) (*TranscriptionResult, error) {
+	candidates := groqkeys.Merge(userKeys, c.fallbackKey)
+	if len(candidates) == 0 {
+		return nil, errors.New("Groq API key belum diatur (tambahkan Groq API Key di Pengaturan)")
 	}
 
 	chunks, cleanup, err := PrepareChunks(ctx, audioPath)
@@ -75,7 +74,7 @@ func (c *GroqClient) TranscribeFile(ctx context.Context, apiKeyOverride, audioPa
 	var fullText strings.Builder
 
 	for _, ch := range chunks {
-		part, err := c.transcribeChunkWithRetry(ctx, key, ch.Path, language)
+		part, err := c.transcribeChunkWithRotation(ctx, candidates, ch.Path, language)
 		if err != nil {
 			return nil, err
 		}
@@ -114,34 +113,53 @@ func (c *GroqClient) TranscribeFile(ctx context.Context, apiKeyOverride, audioPa
 	return merged, nil
 }
 
-func (c *GroqClient) transcribeChunkWithRetry(ctx context.Context, apiKey, filePath, language string) (*TranscriptionResult, error) {
+func (c *GroqClient) transcribeChunkWithRotation(ctx context.Context, candidates []string, filePath, language string) (*TranscriptionResult, error) {
+	ordered := groqkeys.DefaultPool.Order(candidates)
 	var lastErr error
-	for attempt := 0; attempt < 4; attempt++ {
-		res, retryAfter, retryable, err := c.transcribeChunk(ctx, apiKey, filePath, language)
+
+	// Pass 1: try every available key once (immediately rotating on 429 / 413 ASPH / 401)
+	for _, key := range ordered {
+		res, retryAfter, rotate, retryTransient, err := c.transcribeChunk(ctx, key, filePath, language)
 		if err == nil {
+			groqkeys.DefaultPool.ClearCooldown(key)
 			return res, nil
 		}
 		lastErr = err
-		if !retryable || attempt == 3 {
-			break
+		if rotate {
+			cool := retryAfter
+			if cool <= 0 {
+				cool = 5 * time.Minute
+			}
+			groqkeys.DefaultPool.MarkCooldown(key, cool)
+			continue
 		}
-		wait := retryAfter
-		if wait <= 0 {
-			wait = time.Duration(1<<attempt) * 2 * time.Second
-		}
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case <-time.After(wait):
+		if retryTransient {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case <-time.After(2 * time.Second):
+			}
+			res2, _, rotate2, _, err2 := c.transcribeChunk(ctx, key, filePath, language)
+			if err2 == nil {
+				groqkeys.DefaultPool.ClearCooldown(key)
+				return res2, nil
+			}
+			lastErr = err2
+			if rotate2 {
+				groqkeys.DefaultPool.MarkCooldown(key, 5*time.Minute)
+			}
+		} else {
+			return nil, err
 		}
 	}
-	return nil, lastErr
+
+	return nil, fmt.Errorf("semua Groq API key (%d) mencapai limit/gagal: %w", len(ordered), lastErr)
 }
 
-func (c *GroqClient) transcribeChunk(ctx context.Context, apiKey, filePath, language string) (*TranscriptionResult, time.Duration, bool, error) {
+func (c *GroqClient) transcribeChunk(ctx context.Context, apiKey, filePath, language string) (*TranscriptionResult, time.Duration, bool, bool, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 	defer f.Close()
 
@@ -150,10 +168,10 @@ func (c *GroqClient) transcribeChunk(ctx context.Context, apiKey, filePath, lang
 
 	part, err := writer.CreateFormFile("file", filepath.Base(filePath))
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 	if _, err := io.Copy(part, f); err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 
 	_ = writer.WriteField("model", c.model)
@@ -164,44 +182,57 @@ func (c *GroqClient) transcribeChunk(ctx context.Context, apiKey, filePath, lang
 		_ = writer.WriteField("language", strings.TrimSpace(language))
 	}
 	if err := writer.Close(); err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.endpoint, &body)
 	if err != nil {
-		return nil, 0, false, err
+		return nil, 0, false, false, err
 	}
 	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
-		return nil, 0, true, err
+		return nil, 0, false, true, err
 	}
 	defer resp.Body.Close()
 
 	respBytes, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
 	if err != nil {
-		return nil, 0, true, err
+		return nil, 0, false, true, err
 	}
 
-	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		var retryAfter time.Duration
-		if ra := resp.Header.Get("Retry-After"); ra != "" {
-			if sec, convErr := strconv.Atoi(ra); convErr == nil && sec > 0 {
-				retryAfter = time.Duration(sec) * time.Second
-			}
+	var retryAfter time.Duration
+	if ra := resp.Header.Get("Retry-After"); ra != "" {
+		if sec, convErr := strconv.Atoi(ra); convErr == nil && sec > 0 {
+			retryAfter = time.Duration(sec) * time.Second
 		}
-		return nil, retryAfter, true, fmt.Errorf("groq stt status %d: %s", resp.StatusCode, string(respBytes))
+	}
+
+	bodyStr := string(respBytes)
+	lowerBody := strings.ToLower(bodyStr)
+
+	// Rotate API key on 429, 413 rate_limit_exceeded/ASPH, or 401/403 invalid key
+	if resp.StatusCode == http.StatusTooManyRequests ||
+		resp.StatusCode == http.StatusUnauthorized ||
+		resp.StatusCode == http.StatusForbidden ||
+		(resp.StatusCode == http.StatusRequestEntityTooLarge &&
+			(strings.Contains(lowerBody, "rate_limit_exceeded") || strings.Contains(lowerBody, "asph") || strings.Contains(lowerBody, "seconds"))) {
+		return nil, retryAfter, true, false, fmt.Errorf("groq stt status %d: %s", resp.StatusCode, bodyStr)
+	}
+
+	if resp.StatusCode >= 500 {
+		return nil, retryAfter, false, true, fmt.Errorf("groq stt status %d: %s", resp.StatusCode, bodyStr)
 	}
 
 	if resp.StatusCode >= 300 {
-		return nil, 0, false, fmt.Errorf("groq stt error %d: %s", resp.StatusCode, string(respBytes))
+		return nil, 0, false, false, fmt.Errorf("groq stt error %d: %s", resp.StatusCode, bodyStr)
 	}
 
 	var parsed TranscriptionResult
 	if err := json.Unmarshal(respBytes, &parsed); err != nil {
-		return nil, 0, false, fmt.Errorf("decode groq stt response: %w", err)
+		return nil, 0, false, false, fmt.Errorf("decode groq stt response: %w", err)
 	}
-	return &parsed, 0, false, nil
+	return &parsed, 0, false, false, nil
 }

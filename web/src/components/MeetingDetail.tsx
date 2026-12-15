@@ -6,13 +6,14 @@ import {
   FileText,
   ListChecks,
   MessageSquare,
+  MessageSquarePlus,
   RefreshCw,
   Search,
   Send,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
-import type { ChatMessage, Meeting, TranscriptSegment } from "../types";
+import type { ChatMessage, ChatSession, Meeting, TranscriptSegment } from "../types";
 
 interface Props {
   meetingId: string;
@@ -35,6 +36,8 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
   const [tab, setTab] = useState<"summary" | "transcript" | "chat">("summary");
   const [transcriptQuery, setTranscriptQuery] = useState("");
   const [currentTime, setCurrentTime] = useState(0);
+  const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
+  const [activeSessionId, setActiveSessionId] = useState<string>("");
   const [chatMsgs, setChatMsgs] = useState<ChatMessage[]>([]);
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
@@ -54,9 +57,52 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
 
   async function loadChat() {
     try {
-      setChatMsgs(await api.listMeetingChat(meetingId));
+      const list = await api.listMeetingChatSessions(meetingId);
+      setChatSessions(list);
+      if (list.length > 0) {
+        setActiveSessionId(list[0].id);
+        setChatMsgs(await api.listMeetingChat(meetingId, list[0].id));
+      } else {
+        setActiveSessionId("");
+        setChatMsgs([]);
+      }
     } catch {
       // ignore
+    }
+  }
+
+  async function selectChatSession(sid: string) {
+    setActiveSessionId(sid);
+    try {
+      setChatMsgs(await api.listMeetingChat(meetingId, sid));
+    } catch {
+      setChatMsgs([]);
+    }
+  }
+
+  async function handleNewChatSession() {
+    try {
+      const created = await api.createMeetingChatSession(meetingId);
+      setChatSessions((prev) => [created, ...prev]);
+      setActiveSessionId(created.id);
+      setChatMsgs([]);
+    } catch {
+      setActiveSessionId("");
+      setChatMsgs([]);
+    }
+  }
+
+  async function handleDeleteCurrentChat() {
+    if (!activeSessionId) return;
+    if (!confirm("Hapus log percakapan ini?")) return;
+    await api.deleteMeetingChatSession(meetingId, activeSessionId);
+    const remaining = chatSessions.filter((s) => s.id !== activeSessionId);
+    setChatSessions(remaining);
+    if (remaining.length > 0) {
+      await selectChatSession(remaining[0].id);
+    } else {
+      setActiveSessionId("");
+      setChatMsgs([]);
     }
   }
 
@@ -143,8 +189,16 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
     ]);
     setAsking(true);
     try {
-      const reply = await api.askMeeting(meetingId, q);
-      setChatMsgs((prev) => [...prev, reply]);
+      const res = await api.askMeeting(meetingId, q, activeSessionId || undefined);
+      setActiveSessionId(res.session.id);
+      setChatSessions((prev) => {
+        const exists = prev.some((s) => s.id === res.session.id);
+        if (exists) {
+          return [res.session, ...prev.filter((s) => s.id !== res.session.id)];
+        }
+        return [res.session, ...prev];
+      });
+      setChatMsgs((prev) => [...prev, res.message]);
     } catch (err) {
       setChatMsgs((prev) => [
         ...prev,
@@ -446,7 +500,47 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
       )}
 
       {tab === "chat" && (
-        <div className="rounded-2xl border border-zinc-200 bg-white flex flex-col h-[460px] sm:h-[520px] shadow-2xs overflow-hidden">
+        <div className="rounded-2xl border border-zinc-200 bg-white flex flex-col h-[480px] sm:h-[540px] shadow-2xs overflow-hidden">
+          <div className="px-3.5 py-2.5 border-b border-zinc-200 bg-zinc-50/80 flex flex-wrap items-center justify-between gap-2">
+            <div className="flex items-center gap-2 min-w-0 flex-1">
+              {chatSessions.length > 0 ? (
+                <select
+                  value={activeSessionId}
+                  onChange={(e) => void selectChatSession(e.target.value)}
+                  className="max-w-xs w-full rounded-lg border border-zinc-300 bg-white px-2.5 py-1.5 text-xs font-medium text-zinc-800 focus:border-teal-600 focus:outline-none"
+                >
+                  {chatSessions.map((s) => (
+                    <option key={s.id} value={s.id}>
+                      {s.title}
+                    </option>
+                  ))}
+                </select>
+              ) : (
+                <span className="text-xs font-medium text-zinc-500">Percakapan Baru</span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-1.5 shrink-0">
+              <button
+                type="button"
+                onClick={() => void handleNewChatSession()}
+                className="rounded-lg bg-teal-700 hover:bg-teal-800 px-2.5 py-1.5 text-xs font-semibold text-white inline-flex items-center gap-1 cursor-pointer"
+              >
+                <MessageSquarePlus className="w-3.5 h-3.5" /> Baru
+              </button>
+              {activeSessionId && (
+                <button
+                  type="button"
+                  onClick={() => void handleDeleteCurrentChat()}
+                  className="rounded-lg border border-rose-200 bg-rose-50 hover:bg-rose-100 px-2.5 py-1.5 text-xs font-semibold text-rose-700 inline-flex items-center gap-1 cursor-pointer"
+                  title="Hapus percakapan ini"
+                >
+                  <Trash2 className="w-3.5 h-3.5" /> Hapus Log
+                </button>
+              )}
+            </div>
+          </div>
+
           <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#FAF9F6]/50">
             {chatMsgs.length === 0 && (
               <div className="text-sm text-zinc-500 text-center py-12 px-4">

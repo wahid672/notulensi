@@ -6,20 +6,45 @@ import (
 	"github.com/google/uuid"
 )
 
+type GroqKeyEntry struct {
+	ID    string `json:"id"`
+	Label string `json:"label"`
+	Key   string `json:"key,omitempty"`
+	Mask  string `json:"mask,omitempty"`
+}
+
 type User struct {
-	ID                uuid.UUID `json:"id"`
-	Email             string    `json:"email"`
-	Name              string    `json:"name"`
-	PasswordHash      string    `json:"-"`
-	Role              string    `json:"role"` // "superadmin" | "user"
-	IsActive          bool      `json:"is_active"`
-	PreferredLanguage string    `json:"preferred_language"`
-	GroqAPIKey        string    `json:"-"`
-	GroqKeySet        bool      `json:"groq_key_set"`
-	GroqKeyMask       string    `json:"groq_key_mask,omitempty"`
-	MeetingCount      int       `json:"meeting_count,omitempty"`
-	CreatedAt         time.Time `json:"created_at"`
-	UpdatedAt         time.Time `json:"updated_at"`
+	ID                uuid.UUID      `json:"id"`
+	Email             string         `json:"email"`
+	Name              string         `json:"name"`
+	PasswordHash      string         `json:"-"`
+	Role              string         `json:"role"` // "superadmin" | "user"
+	IsActive          bool           `json:"is_active"`
+	PreferredLanguage string         `json:"preferred_language"`
+	GroqAPIKey        string         `json:"-"`
+	GroqAPIKeysRaw    []GroqKeyEntry `json:"-"`
+	GroqKeys          []GroqKeyEntry `json:"groq_keys"`
+	GroqKeySet        bool           `json:"groq_key_set"`
+	GroqKeyMask       string         `json:"groq_key_mask,omitempty"`
+	MeetingCount      int            `json:"meeting_count,omitempty"`
+	CreatedAt         time.Time      `json:"created_at"`
+	UpdatedAt         time.Time      `json:"updated_at"`
+}
+
+// EffectiveGroqKeys returns all raw non-empty Groq keys in configured order.
+func (u *User) EffectiveGroqKeys() []string {
+	var keys []string
+	seen := make(map[string]bool)
+	for _, entry := range u.GroqAPIKeysRaw {
+		if entry.Key != "" && !seen[entry.Key] {
+			keys = append(keys, entry.Key)
+			seen[entry.Key] = true
+		}
+	}
+	if u.GroqAPIKey != "" && !seen[u.GroqAPIKey] {
+		keys = append(keys, u.GroqAPIKey)
+	}
+	return keys
 }
 
 type ActionItem struct {
@@ -82,10 +107,20 @@ type SearchHit struct {
 	Score        float64   `json:"score"`
 }
 
+type ChatSession struct {
+	ID        uuid.UUID  `json:"id"`
+	UserID    uuid.UUID  `json:"user_id"`
+	MeetingID *uuid.UUID `json:"meeting_id,omitempty"`
+	Title     string     `json:"title"`
+	CreatedAt time.Time  `json:"created_at"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
 type ChatMessage struct {
 	ID        int64      `json:"id"`
 	UserID    uuid.UUID  `json:"user_id"`
 	MeetingID *uuid.UUID `json:"meeting_id,omitempty"`
+	SessionID *uuid.UUID `json:"session_id,omitempty"`
 	Role      string     `json:"role"`
 	Content   string     `json:"content"`
 	CreatedAt time.Time  `json:"created_at"`
