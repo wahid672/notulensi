@@ -64,6 +64,7 @@ func NewServer(
 func (s *Server) Router() http.Handler {
 	r := chi.NewRouter()
 	r.Use(middleware.RealIP)
+	r.Use(middleware.Logger)
 	r.Use(middleware.Recoverer)
 	r.Use(corsMiddleware)
 
@@ -660,7 +661,8 @@ func (s *Server) handleAskMeeting(w http.ResponseWriter, r *http.Request) {
 
 	answer, err := s.ai.AskMeeting(r.Context(), m, segments, history, strings.TrimSpace(req.Question))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		s.log.Error("ask meeting failed", "meeting_id", id, "err", err)
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 
@@ -694,7 +696,8 @@ func (s *Server) handleAskGlobal(w http.ResponseWriter, r *http.Request) {
 	history, _ := s.store.ListChatMessages(r.Context(), uid, nil, 20)
 	answer, hits, err := s.ai.AskGlobal(r.Context(), uid, history, strings.TrimSpace(req.Question))
 	if err != nil {
-		writeError(w, http.StatusBadGateway, err.Error())
+		s.log.Error("ask global failed", "user_id", uid, "err", err)
+		writeError(w, http.StatusUnprocessableEntity, err.Error())
 		return
 	}
 	_, _ = s.store.AppendChatMessage(r.Context(), uid, nil, "user", strings.TrimSpace(req.Question))

@@ -322,7 +322,11 @@ func (c *Client) chatCompletion(ctx context.Context, messages []ChatMessage, jso
 	}
 
 	if resp.StatusCode >= 300 {
-		return "", fmt.Errorf("llm status %d: %s", resp.StatusCode, string(respBytes))
+		msg := strings.TrimSpace(string(respBytes))
+		if len(msg) > 500 {
+			msg = msg[:500] + "..."
+		}
+		return "", fmt.Errorf("llm status %d: %s", resp.StatusCode, msg)
 	}
 
 	var parsed struct {
