@@ -45,7 +45,7 @@ Edit `.env` minimal pada bagian berikut:
 APP_IMAGE=ghcr.io/wahid672/notulensi:latest
 POSTGRES_PASSWORD=ganti_password_postgres_yang_kuat
 JWT_SECRET=ganti_dengan_string_acak_minimal_32_karakter
-APP_BASE_URL=https://notulensi.domainanda.com
+APP_BASE_URL=https://notulensi.wahidalimudin.web.id
 GROQ_API_KEY=gsk_xxxxxxxxxxxxxxxxxxxxxxxx
 ```
 
@@ -55,7 +55,7 @@ docker compose pull
 docker compose up -d
 ```
 
-Akses aplikasi melalui domain Caddy Anda (`https://notulensi.domainanda.com`).
+Akses aplikasi melalui domain Caddy Anda (`https://notulensi.wahidalimudin.web.id`).
 
 ---
 
@@ -64,5 +64,5 @@ Akses aplikasi melalui domain Caddy Anda (`https://notulensi.domainanda.com`).
 - **Kapasitas RAM:** Setiap bot Google Meet aktif memakan ±400–600 MB RAM. Atur `MAX_CONCURRENT_BOTS=2` (untuk VPS 2–4 GB RAM) atau sesuaikan dengan spesifikasi server Anda.
 - **Google Meet Guest Admission:** Bot bergabung sebagai guest (atau akun jika profil digunakan). Pastikan host Google Meet mengizinkan peserta masuk dari *waiting room* (*Ask to join*).
 - **Google Calendar OAuth2 (Opsional):** Jika ingin auto-join dari kalender, buat OAuth Client ID di Google Cloud Console dengan Authorized Redirect URI:
-  `https://domainanda.com/api/calendar/callback`
+  `https://notulensi.wahidalimudin.web.id/api/calendar/callback`
   lalu isi `GOOGLE_CLIENT_ID` dan `GOOGLE_CLIENT_SECRET` di `.env`.

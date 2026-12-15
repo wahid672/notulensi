@@ -37,7 +37,7 @@ services:
       PORT: "8080"
       DATABASE_URL: "postgres://${POSTGRES_USER:-notulensi}:${POSTGRES_PASSWORD:-notulensi_secret_change_me}@postgres:5432/${POSTGRES_DB:-notulensi}?sslmode=disable"
       JWT_SECRET: ${JWT_SECRET:-please-change-this-to-a-long-random-secret-key}
-      APP_BASE_URL: ${APP_BASE_URL:-http://localhost:8080}
+      APP_BASE_URL: ${APP_BASE_URL:-https://notulensi.wahidalimudin.web.id}
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
 
       # Groq API (1 API key cukup untuk Whisper STT + LLM Summary/Ask AI)
