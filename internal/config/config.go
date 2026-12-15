@@ -63,7 +63,7 @@ func Load() *Config {
 
 		LLMBaseURL: strings.TrimRight(getEnv("LLM_BASE_URL", "https://api.groq.com/openai/v1"), "/"),
 		LLMAPIKey:  llmKey,
-		LLMModel:   getEnv("LLM_MODEL", "llama-3.3-70b-versatile"),
+		LLMModel:   getEnv("LLM_MODEL", "openai/gpt-oss-120b"),
 
 		EmbeddingBaseURL: strings.TrimRight(strings.TrimSpace(os.Getenv("EMBEDDING_BASE_URL")), "/"),
 		EmbeddingAPIKey:  strings.TrimSpace(os.Getenv("EMBEDDING_API_KEY")),
