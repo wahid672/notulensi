@@ -1,0 +1,103 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <title>Notulensi Recorder</title>
+    <style>
+      * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
+      body {
+        width: 340px;
+        margin: 0;
+        padding: 16px;
+        background: #020617;
+        color: #f1f5f9;
+      }
+      .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
+      .brand { font-weight: 700; font-size: 15px; color: #10b981; }
+      .sub { font-size: 11px; color: #94a3b8; }
+      label { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 4px; margin-top: 10px; }
+      input, select {
+        width: 100%; padding: 8px 10px; border-radius: 8px;
+        border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 12px;
+      }
+      button {
+        width: 100%; padding: 10px; border-radius: 8px; border: 0;
+        font-weight: 600; font-size: 13px; cursor: pointer; margin-top: 12px;
+      }
+      .btn-primary { background: #10b981; color: #020617; }
+      .btn-danger { background: #ef4444; color: #fff; }
+      .btn-ghost { background: #1e293b; color: #cbd5e1; font-size: 11px; padding: 7px; }
+      .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: #cbd5e1; }
+      .row input[type="checkbox"] { width: auto; margin: 0; }
+      .card {
+        border: 1px solid #1e293b; background: #0f172a; border-radius: 10px; padding: 12px;
+      }
+      .timer { font-size: 24px; font-weight: 700; font-family: monospace; color: #f87171; text-align: center; margin: 8px 0; }
+      .msg { margin-top: 10px; font-size: 11px; padding: 8px; border-radius: 8px; }
+      .msg.err { background: rgba(239,68,68,0.12); color: #fca5a5; border: 1px solid rgba(239,68,68,0.3); }
+      .msg.ok { background: rgba(16,185,129,0.12); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.3); }
+      a { color: #34d399; text-decoration: none; }
+      .hidden { display: none; }
+    </style>
+  </head>
+  <body>
+    <div class="header">
+      <div>
+        <div class="brand">Notulensi Recorder</div>
+        <div class="sub" id="userLabel">Not signed in</div>
+      </div>
+      <a id="openDash" href="#" target="_blank" style="font-size:11px;">Dashboard ↗</a>
+    </div>
+
+    <!-- Login View -->
+    <div id="loginView" class="card hidden">
+      <form id="loginForm">
+        <label>Server URL</label>
+        <input id="serverUrl" type="url" required placeholder="https://notulensi.wahidalimudin.web.id" />
+        <label>Email</label>
+        <input id="email" type="email" required placeholder="you@company.com" />
+        <label>Password</label>
+        <input id="password" type="password" required />
+        <button type="submit" class="btn-primary">Sign In</button>
+      </form>
+    </div>
+
+    <!-- Recorder View -->
+    <div id="recorderView" class="card hidden">
+      <div id="idleBox">
+        <div class="sub" id="tabTitle" style="margin-bottom:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
+        <label style="margin-top:4px;">Meeting Title (optional)</label>
+        <input id="meetingTitle" type="text" placeholder="Weekly Sync" />
+        <label>Language</label>
+        <select id="language">
+          <option value="">Auto-detect</option>
+          <option value="id">Bahasa Indonesia (id)</option>
+          <option value="en">English (en)</option>
+        </select>
+        <label class="row">
+          <input id="includeMic" type="checkbox" checked />
+          <span>Rekam mikrofon saya juga</span>
+        </label>
+        <button id="startBtn" class="btn-primary">Start Recording Tab</button>
+      </div>
+
+      <div id="recordingBox" class="hidden">
+        <div class="sub" style="text-align:center;">Recording meeting tab audio...</div>
+        <div class="timer" id="timerDisplay">00:00</div>
+        <button id="stopBtn" class="btn-danger">Stop & Upload to Notulensi</button>
+      </div>
+
+      <div id="uploadingBox" class="hidden">
+        <div class="sub" style="text-align:center; padding: 14px 0;">
+          Uploading audio to Notulensi & Groq Whisper...
+        </div>
+      </div>
+
+      <button id="logoutBtn" class="btn-ghost">Sign Out</button>
+    </div>
+
+    <div id="statusMsg" class="msg hidden"></div>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

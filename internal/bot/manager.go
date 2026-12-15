@@ -22,9 +22,9 @@ import (
 
 // SpeakerSpan represents a period when a specific participant was actively speaking.
 type SpeakerSpan struct {
-	Speaker  string
-	StartSec float64
-	EndSec   float64
+	Speaker  string  `json:"speaker"`
+	StartSec float64 `json:"start_sec"`
+	EndSec   float64 `json:"end_sec"`
 }
 
 // CompletionHandler is invoked after the bot finishes recording audio for a meeting.

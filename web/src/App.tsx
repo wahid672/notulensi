@@ -2,6 +2,8 @@ import { useEffect, useState, type FormEvent } from "react";
 import {
   Bot,
   Calendar,
+  Chrome,
+  Download,
   LogOut,
   MessageSquare,
   Mic,
@@ -33,6 +35,7 @@ export default function App() {
 
   const [showJoinModal, setShowJoinModal] = useState(false);
   const [showUploadModal, setShowUploadModal] = useState(false);
+  const [showExtensionModal, setShowExtensionModal] = useState(false);
 
   useEffect(() => {
     void api.capabilities().then(setCaps).catch(() => {});
@@ -138,6 +141,12 @@ export default function App() {
                 setSelectedMeetingId(null);
               }}
             />
+            <NavButton
+              active={false}
+              icon={<Chrome className="w-4 h-4" />}
+              label="Chrome Extension"
+              onClick={() => setShowExtensionModal(true)}
+            />
           </nav>
 
           {caps && (
@@ -216,6 +225,12 @@ export default function App() {
                     <Calendar className="w-3.5 h-3.5 text-emerald-400" /> Sync Calendar
                   </button>
                 )}
+                <button
+                  onClick={() => setShowExtensionModal(true)}
+                  className="rounded-lg border border-emerald-500/40 bg-emerald-500/10 hover:bg-emerald-500/20 px-3.5 py-2 text-xs font-semibold text-emerald-300 inline-flex items-center gap-1.5 cursor-pointer"
+                >
+                  <Chrome className="w-3.5 h-3.5" /> Chrome Extension
+                </button>
                 <button
                   onClick={() => setShowUploadModal(true)}
                   className="rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-2 text-xs font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer"
@@ -310,6 +325,10 @@ export default function App() {
           }}
         />
       )}
+
+      {showExtensionModal && (
+        <ExtensionModal onClose={() => setShowExtensionModal(false)} />
+      )}
     </div>
   );
 }
@@ -337,6 +356,45 @@ function NavButton({
       {icon}
       <span>{label}</span>
     </button>
+  );
+}
+
+function ExtensionModal({ onClose }: { onClose: () => void }) {
+  return (
+    <div className="fixed inset-0 bg-black/75 flex items-center justify-center p-4 z-50">
+      <div className="w-full max-w-lg rounded-2xl border border-slate-800 bg-slate-900 p-6 space-y-4">
+        <div className="flex items-center justify-between">
+          <h2 className="text-lg font-bold text-white flex items-center gap-2">
+            <Chrome className="w-5 h-5 text-emerald-400" /> Notulensi Chrome Extension
+          </h2>
+          <button onClick={onClose} className="text-slate-400 hover:text-white cursor-pointer">
+            <X className="w-5 h-5" />
+          </button>
+        </div>
+
+        <p className="text-xs text-slate-300 leading-relaxed">
+          Rekam audio tab Google Meet (atau Zoom Web / MS Teams) langsung dari Chrome laptop Anda,
+          lengkap dengan deteksi nama pembicara dan suara mikrofon Anda—tanpa risiko diblokir Google Meet.
+        </p>
+
+        <div className="rounded-xl border border-slate-800 bg-slate-950 p-4 space-y-2 text-xs text-slate-300">
+          <div className="font-semibold text-white mb-1">Cara Pasang (Sekali Saja):</div>
+          <div>1. Klik tombol <strong>Download Extension (.zip)</strong> di bawah lalu <strong>Extract</strong> file ZIP-nya.</div>
+          <div>2. Buka tab baru di Chrome dan ketik <code>chrome://extensions</code>.</div>
+          <div>3. Aktifkan toggle <strong>Developer mode</strong> di pojok kanan atas.</div>
+          <div>4. Klik <strong>Load unpacked</strong> lalu pilih folder <code>notulensi-extension</code> hasil extract.</div>
+          <div>5. Buka Google Meet → klik ikon <strong>Notulensi Recorder</strong> → Sign In → klik <strong>Start Recording Tab</strong>.</div>
+        </div>
+
+        <a
+          href="/api/extension/download"
+          download="notulensi-extension.zip"
+          className="w-full rounded-lg bg-emerald-500 hover:bg-emerald-400 py-2.5 text-sm font-semibold text-slate-950 inline-flex items-center justify-center gap-2"
+        >
+          <Download className="w-4 h-4" /> Download Extension (.zip)
+        </a>
+      </div>
+    </div>
   );
 }
 

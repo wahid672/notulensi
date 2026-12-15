@@ -1,6 +1,8 @@
 package api
 
 import (
+	"archive/zip"
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -20,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/notulensi/notulensi/internal/ai"
+	"github.com/notulensi/notulensi/internal/api/extdist"
 	"github.com/notulensi/notulensi/internal/api/webdist"
 	"github.com/notulensi/notulensi/internal/auth"
 	"github.com/notulensi/notulensi/internal/bot"
@@ -75,6 +78,7 @@ func (s *Server) Router() http.Handler {
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
 		r.Get("/system/capabilities", s.handleCapabilities)
+		r.Get("/extension/download", s.handleDownloadExtension)
 		r.Post("/auth/register", s.handleRegister)
 		r.Post("/auth/login", s.handleLogin)
 		r.Get("/calendar/callback", s.handleCalendarCallback)
@@ -151,6 +155,53 @@ func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 		"status":      "ok",
 		"active_bots": s.processor.BotManager().ActiveCount(),
 	})
+}
+
+func (s *Server) handleDownloadExtension(w http.ResponseWriter, r *http.Request) {
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+
+	subFS, err := fs.Sub(extdist.FS, "files")
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "extension files unavailable")
+		return
+	}
+
+	err = fs.WalkDir(subFS, ".", func(p string, d fs.DirEntry, walkErr error) error {
+		if walkErr != nil || d.IsDir() {
+			return walkErr
+		}
+		var data []byte
+		if p == "config.json" {
+			data, _ = json.MarshalIndent(map[string]string{
+				"server_url": s.cfg.AppBaseURL,
+			}, "", "  ")
+		} else {
+			data, err = fs.ReadFile(subFS, p)
+			if err != nil {
+				return err
+			}
+		}
+		fw, err := zw.Create("notulensi-extension/" + p)
+		if err != nil {
+			return err
+		}
+		_, err = fw.Write(data)
+		return err
+	})
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to package extension")
+		return
+	}
+	if err := zw.Close(); err != nil {
+		writeError(w, http.StatusInternalServerError, "failed to finalize zip")
+		return
+	}
+
+	w.Header().Set("Content-Type", "application/zip")
+	w.Header().Set("Content-Disposition", `attachment; filename="notulensi-extension.zip"`)
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(buf.Bytes())
 }
 
 func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
@@ -488,6 +539,10 @@ func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
 	if lang == "" {
 		lang = user.PreferredLanguage
 	}
+	var spans []bot.SpeakerSpan
+	if rawSpans := strings.TrimSpace(r.FormValue("speaker_spans")); rawSpans != "" {
+		_ = json.Unmarshal([]byte(rawSpans), &spans)
+	}
 
 	meetingID := uuid.New()
 	_ = os.MkdirAll(s.cfg.AudioDir, 0o755)
@@ -535,7 +590,7 @@ func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
 			dur := stt.ProbeDuration(bg, finalOggPath)
 			_ = s.store.UpdateMeetingAudio(bg, meetingID, finalOggPath, dur)
 		}
-		if err := s.processor.ProcessAudio(bg, meetingID, audioToUse, nil); err != nil {
+		if err := s.processor.ProcessAudio(bg, meetingID, audioToUse, spans); err != nil {
 			s.log.Error("upload processing failed", "meeting_id", meetingID, "err", err)
 			_ = s.store.UpdateMeetingStatus(bg, meetingID, "failed", err.Error())
 		}
