@@ -125,6 +125,23 @@ export const api = {
     request<{ status: string }>(`/api/meetings/${id}/reprocess`, {
       method: "POST",
     }),
+  inferSpeakers: (id: string) =>
+    request<TranscriptSegment[]>(`/api/meetings/${id}/infer-speakers`, {
+      method: "POST",
+    }),
+  renameSpeaker: (
+    id: string,
+    payload: {
+      segment_id?: number;
+      old_speaker: string;
+      new_speaker: string;
+      apply_to_all: boolean;
+    }
+  ) =>
+    request<TranscriptSegment[]>(`/api/meetings/${id}/speakers`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
   deleteMeeting: (id: string) =>
     request<{ deleted: boolean }>(`/api/meetings/${id}`, {
       method: "DELETE",

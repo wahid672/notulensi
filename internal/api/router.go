@@ -94,6 +94,8 @@ func (s *Server) Router() http.Handler {
 			r.Patch("/meetings/{id}", s.handleUpdateMeeting)
 			r.Delete("/meetings/{id}", s.handleDeleteMeeting)
 			r.Post("/meetings/{id}/reprocess", s.handleReprocessMeeting)
+			r.Post("/meetings/{id}/infer-speakers", s.handleInferSpeakers)
+			r.Patch("/meetings/{id}/speakers", s.handleRenameSpeaker)
 			r.Get("/meetings/{id}/audio", s.handleGetAudio)
 			r.Get("/meetings/{id}/chat/sessions", s.handleListMeetingChatSessions)
 			r.Post("/meetings/{id}/chat/sessions", s.handleCreateMeetingChatSession)
@@ -826,6 +828,77 @@ func (s *Server) handleReprocessMeeting(w http.ResponseWriter, r *http.Request) 
 		}
 	}()
 	writeJSON(w, http.StatusAccepted, map[string]string{"status": "processing"})
+}
+
+func (s *Server) handleInferSpeakers(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	m, err := s.store.GetMeeting(r.Context(), uid, id)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
+	segments, err := s.store.ListTranscriptSegments(r.Context(), id)
+	if err != nil || len(segments) == 0 {
+		writeError(w, http.StatusBadRequest, "belum ada transkrip untuk dianalisis")
+		return
+	}
+
+	updated := s.ai.InferSpeakers(r.Context(), user.EffectiveGroqKeys(), m.Title, segments)
+	if err := s.store.ReplaceTranscriptSegments(r.Context(), id, updated); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	saved, _ := s.store.ListTranscriptSegments(r.Context(), id)
+	go func() {
+		_ = s.ai.BuildAndStoreChunks(context.Background(), uid, id, saved)
+	}()
+	writeJSON(w, http.StatusOK, saved)
+}
+
+func (s *Server) handleRenameSpeaker(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	id, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid meeting id")
+		return
+	}
+	if _, err := s.store.GetMeeting(r.Context(), uid, id); err != nil {
+		writeError(w, http.StatusNotFound, "meeting not found")
+		return
+	}
+	var req struct {
+		SegmentID  int64  `json:"segment_id"`
+		OldSpeaker string `json:"old_speaker"`
+		NewSpeaker string `json:"new_speaker"`
+		ApplyToAll bool   `json:"apply_to_all"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	if err := s.store.RenameMeetingSpeaker(r.Context(), id, req.SegmentID, req.OldSpeaker, req.NewSpeaker, req.ApplyToAll); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	saved, err := s.store.ListTranscriptSegments(r.Context(), id)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	go func() {
+		_ = s.ai.BuildAndStoreChunks(context.Background(), uid, id, saved)
+	}()
+	writeJSON(w, http.StatusOK, saved)
 }
 
 func (s *Server) handleGetAudio(w http.ResponseWriter, r *http.Request) {

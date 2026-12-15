@@ -3,6 +3,7 @@ import {
   ArrowLeft,
   CheckCircle2,
   ClipboardCopy,
+  Edit2,
   FileText,
   ListChecks,
   MessageSquare,
@@ -10,7 +11,9 @@ import {
   RefreshCw,
   Search,
   Send,
+  Sparkles,
   Trash2,
+  X,
 } from "lucide-react";
 import { api } from "../api";
 import type { ChatMessage, ChatSession, Meeting, TranscriptSegment } from "../types";
@@ -42,6 +45,14 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
   const [question, setQuestion] = useState("");
   const [asking, setAsking] = useState(false);
   const [copied, setCopied] = useState(false);
+  const [inferringSpeakers, setInferringSpeakers] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<{
+    segmentId?: number;
+    oldSpeaker: string;
+  } | null>(null);
+  const [newSpeakerName, setNewSpeakerName] = useState("");
+  const [applyToAll, setApplyToAll] = useState(true);
+  const [renamingSpeaker, setRenamingSpeaker] = useState(false);
   const [error, setError] = useState("");
   const audioRef = useRef<HTMLAudioElement>(null);
 
@@ -126,6 +137,45 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
   async function handleReprocess() {
     await api.reprocessMeeting(meetingId);
     void load();
+  }
+
+  async function handleInferSpeakers() {
+    if (inferringSpeakers) return;
+    setInferringSpeakers(true);
+    try {
+      const updated = await api.inferSpeakers(meetingId);
+      setSegments(updated);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Gagal mendeteksi pembicara");
+    } finally {
+      setInferringSpeakers(false);
+    }
+  }
+
+  function openRenameModal(oldSpeaker: string, segmentId?: number, defaultApplyAll = true) {
+    setRenameTarget({ segmentId, oldSpeaker });
+    setNewSpeakerName(oldSpeaker);
+    setApplyToAll(defaultApplyAll);
+  }
+
+  async function submitRenameSpeaker(e: FormEvent) {
+    e.preventDefault();
+    if (!renameTarget || !newSpeakerName.trim() || renamingSpeaker) return;
+    setRenamingSpeaker(true);
+    try {
+      const updated = await api.renameSpeaker(meetingId, {
+        segment_id: renameTarget.segmentId,
+        old_speaker: renameTarget.oldSpeaker,
+        new_speaker: newSpeakerName.trim(),
+        apply_to_all: applyToAll,
+      });
+      setSegments(updated);
+      setRenameTarget(null);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : "Gagal mengubah nama pembicara");
+    } finally {
+      setRenamingSpeaker(false);
+    }
   }
 
   async function handleDelete() {
@@ -452,16 +502,54 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
 
       {tab === "transcript" && (
         <div className="space-y-4">
-          <div className="relative">
-            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-3" />
-            <input
-              type="text"
-              value={transcriptQuery}
-              onChange={(e) => setTranscriptQuery(e.target.value)}
-              placeholder="Cari kata kunci atau nama pembicara..."
-              className="w-full rounded-xl border border-zinc-200 bg-white pl-10 pr-4 py-2.5 text-sm text-zinc-900 placeholder-zinc-400 focus:border-teal-600 focus:outline-none"
-            />
+          <div className="flex flex-col sm:flex-row gap-2.5">
+            <div className="relative flex-1">
+              <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-3" />
+              <input
+                type="text"
+                value={transcriptQuery}
+                onChange={(e) => setTranscriptQuery(e.target.value)}
+                placeholder="Cari kata kunci atau nama pembicara..."
+                className="w-full rounded-xl border border-zinc-200 bg-white pl-10 pr-4 py-2.5 text-sm text-zinc-900 placeholder-zinc-400 focus:border-teal-600 focus:outline-none"
+              />
+            </div>
+
+            {segments.length > 0 && (
+              <button
+                type="button"
+                disabled={inferringSpeakers}
+                onClick={() => void handleInferSpeakers()}
+                className="rounded-xl border border-teal-200 bg-teal-50 hover:bg-teal-100/70 disabled:opacity-50 px-3.5 py-2.5 text-xs font-semibold text-teal-800 inline-flex items-center justify-center gap-1.5 cursor-pointer shrink-0"
+              >
+                <Sparkles className="w-3.5 h-3.5" />
+                {inferringSpeakers ? "Mendeteksi Pembicara..." : "Deteksi Pembicara (AI)"}
+              </button>
+            )}
           </div>
+
+          {segments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-1.5 text-xs">
+              <span className="text-zinc-500 font-medium mr-1">Pembicara (klik untuk ubah):</span>
+              {Object.entries(
+                segments.reduce<Record<string, number>>((acc, s) => {
+                  acc[s.speaker_name] = (acc[s.speaker_name] || 0) + 1;
+                  return acc;
+                }, {})
+              ).map(([sp, count]) => (
+                <button
+                  key={sp}
+                  type="button"
+                  onClick={() => openRenameModal(sp, undefined, true)}
+                  className="inline-flex items-center gap-1.5 rounded-full border border-zinc-200 bg-white hover:border-teal-600 px-2.5 py-1 text-xs font-semibold text-zinc-700 cursor-pointer transition"
+                  title="Klik untuk ganti nama pembicara ini"
+                >
+                  <span className="text-teal-700">{sp}</span>
+                  <span className="text-[10px] text-zinc-400">({count})</span>
+                  <Edit2 className="w-3 h-3 text-zinc-400" />
+                </button>
+              ))}
+            </div>
+          )}
 
           <div className="rounded-2xl border border-zinc-200 bg-white divide-y divide-zinc-100 shadow-2xs overflow-hidden">
             {filteredSegments.length === 0 ? (
@@ -483,9 +571,18 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
                     } ${isActive ? "bg-teal-50/70 border-l-4 border-l-teal-700" : ""}`}
                   >
                     <div className="flex items-center gap-2 mb-1">
-                      <span className="text-xs font-bold text-teal-700">
-                        {seg.speaker_name}
-                      </span>
+                      <button
+                        type="button"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          openRenameModal(seg.speaker_name, seg.id, true);
+                        }}
+                        title="Ubah nama pembicara"
+                        className="group inline-flex items-center gap-1 text-xs font-bold text-teal-700 hover:text-teal-900 cursor-pointer"
+                      >
+                        <span>{seg.speaker_name}</span>
+                        <Edit2 className="w-3 h-3 opacity-0 group-hover:opacity-100 transition text-zinc-400" />
+                      </button>
                       <span className="text-[11px] font-mono text-zinc-400">
                         {formatTime(seg.start_sec)}
                       </span>
@@ -587,6 +684,62 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
               <span className="hidden sm:inline">Kirim</span>
             </button>
           </form>
+        </div>
+      )}
+
+      {renameTarget && (
+        <div className="fixed inset-0 bg-zinc-950/50 backdrop-blur-xs flex items-center justify-center p-4 z-50">
+          <div className="w-full max-w-md rounded-2xl border border-zinc-200 bg-white p-6 space-y-4 shadow-xl">
+            <div className="flex items-center justify-between">
+              <h2 className="text-base font-bold text-zinc-950">Ubah Nama Pembicara</h2>
+              <button
+                type="button"
+                onClick={() => setRenameTarget(null)}
+                className="text-zinc-400 hover:text-zinc-800 cursor-pointer"
+              >
+                <X className="w-5 h-5" />
+              </button>
+            </div>
+
+            <form onSubmit={submitRenameSpeaker} className="space-y-3">
+              <div>
+                <label className="block text-xs font-semibold text-zinc-700 mb-1">
+                  Nama Pembicara Baru
+                </label>
+                <input
+                  type="text"
+                  required
+                  autoFocus
+                  value={newSpeakerName}
+                  onChange={(e) => setNewSpeakerName(e.target.value)}
+                  placeholder="Misal: Budi Santoso"
+                  className="w-full rounded-xl border border-zinc-300 px-3.5 py-2 text-sm text-zinc-900 focus:border-teal-600 focus:outline-none"
+                />
+              </div>
+
+              {renameTarget.segmentId !== undefined && (
+                <label className="flex items-center gap-2 text-xs text-zinc-700 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={applyToAll}
+                    onChange={(e) => setApplyToAll(e.target.checked)}
+                    className="rounded border-zinc-300 accent-teal-700"
+                  />
+                  <span>
+                    Terapkan ke semua baris <strong>"{renameTarget.oldSpeaker}"</strong> di rapat ini
+                  </span>
+                </label>
+              )}
+
+              <button
+                type="submit"
+                disabled={renamingSpeaker || !newSpeakerName.trim()}
+                className="w-full rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 py-2.5 text-sm font-semibold text-white cursor-pointer"
+              >
+                {renamingSpeaker ? "Menyimpan..." : "Simpan Nama Pembicara"}
+              </button>
+            </form>
+          </div>
         </div>
       )}
     </div>

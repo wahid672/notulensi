@@ -468,6 +468,30 @@ func scanMeetingRow(row rowScanner) (*Meeting, error) {
 
 // --- Transcripts & Chunks ---
 
+func (s *Store) RenameMeetingSpeaker(ctx context.Context, meetingID uuid.UUID, segmentID int64, oldSpeaker, newSpeaker string, applyToAll bool) error {
+	cleanNew := strings.TrimSpace(newSpeaker)
+	if cleanNew == "" {
+		return errors.New("nama pembicara tidak boleh kosong")
+	}
+	if applyToAll && strings.TrimSpace(oldSpeaker) != "" {
+		_, err := s.pool.Exec(ctx, `
+			UPDATE transcript_segments
+			SET speaker_name = $3
+			WHERE meeting_id = $1 AND speaker_name = $2
+		`, meetingID, strings.TrimSpace(oldSpeaker), cleanNew)
+		return err
+	}
+	if segmentID <= 0 {
+		return errors.New("segment_id atau old_speaker wajib diisi")
+	}
+	_, err := s.pool.Exec(ctx, `
+		UPDATE transcript_segments
+		SET speaker_name = $3
+		WHERE meeting_id = $1 AND id = $2
+	`, meetingID, segmentID, cleanNew)
+	return err
+}
+
 func (s *Store) ReplaceTranscriptSegments(ctx context.Context, meetingID uuid.UUID, segments []TranscriptSegment) error {
 	tx, err := s.pool.Begin(ctx)
 	if err != nil {

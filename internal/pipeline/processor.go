@@ -56,6 +56,9 @@ func (p *Processor) ProcessAudio(ctx context.Context, meetingID uuid.UUID, audio
 	}
 
 	segments := aligner.Align(meetingID, res.Segments, spans)
+	if len(spans) == 0 && len(segments) > 0 {
+		segments = p.ai.InferSpeakers(ctx, userKeys, meeting.Title, segments)
+	}
 	if err := p.store.ReplaceTranscriptSegments(ctx, meetingID, segments); err != nil {
 		return fmt.Errorf("save transcript: %w", err)
 	}

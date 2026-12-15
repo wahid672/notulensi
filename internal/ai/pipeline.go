@@ -101,6 +101,95 @@ Only include facts explicitly grounded in the transcript.`, langHint)
 	return &summary, nil
 }
 
+// InferSpeakers infers speaker turns/names from transcript context when no hardware/DOM speaker spans exist.
+func (c *Client) InferSpeakers(ctx context.Context, userKeys []string, title string, segments []db.TranscriptSegment) []db.TranscriptSegment {
+	if len(segments) == 0 {
+		return segments
+	}
+	keys := c.resolveKeys(userKeys)
+	if len(keys) == 0 {
+		return segments
+	}
+
+	out := make([]db.TranscriptSegment, len(segments))
+	copy(out, segments)
+
+	const batchSize = 60
+	knownSpeakers := make([]string, 0, 8)
+	seenSpeaker := make(map[string]bool)
+
+	for start := 0; start < len(out); start += batchSize {
+		end := start + batchSize
+		if end > len(out) {
+			end = len(out)
+		}
+
+		var promptBuf strings.Builder
+		promptBuf.WriteString(fmt.Sprintf("Meeting Title: %s\n", title))
+		if len(knownSpeakers) > 0 {
+			promptBuf.WriteString("Speakers identified so far: " + strings.Join(knownSpeakers, ", ") + "\n")
+		}
+		if start > 0 {
+			ctxStart := start - 5
+			if ctxStart < 0 {
+				ctxStart = 0
+			}
+			promptBuf.WriteString("\nPrevious context (already labeled, do NOT return these):\n")
+			for i := ctxStart; i < start; i++ {
+				promptBuf.WriteString(fmt.Sprintf("[%s] %s: %s\n", FormatTimestamp(out[i].StartSec), out[i].SpeakerName, out[i].Text))
+			}
+		}
+
+		promptBuf.WriteString("\nSegments to label:\n")
+		for i := start; i < end; i++ {
+			promptBuf.WriteString(fmt.Sprintf(`{"seq":%d,"time":"%s","text":%q}`+"\n", i, FormatTimestamp(out[i].StartSec), out[i].Text))
+		}
+
+		sysPrompt := `You are an expert conversation diarization assistant.
+Given consecutive transcript segments from a meeting, infer who is speaking on each segment based on conversational turns, questions/answers, greetings, and context.
+Rules:
+1. Reuse consistent labels across segments: if a speaker's actual name is clearly revealed in context (e.g. someone greets them by name before they reply, or they introduce themselves), use that name (e.g. "Budi"). Otherwise use consistent generic labels like "Pembicara 1", "Pembicara 2", "Pembicara 3".
+2. Keep the same speaker label across consecutive segments if it is clearly a continuation of the same person's thought.
+3. Return ONLY a valid JSON object matching this schema (no markdown fences):
+{"items":[{"seq":0,"speaker":"Pembicara 1"}]}`
+
+		raw, err := c.chatCompletionWithRotation(ctx, keys, []ChatMessage{
+			{Role: "system", Content: sysPrompt},
+			{Role: "user", Content: promptBuf.String()},
+		}, true)
+		if err != nil {
+			continue
+		}
+
+		var parsed struct {
+			Items []struct {
+				Seq     int    `json:"seq"`
+				Speaker string `json:"speaker"`
+			} `json:"items"`
+		}
+		if err := json.Unmarshal([]byte(stripJSONFences(raw)), &parsed); err != nil {
+			continue
+		}
+
+		for _, item := range parsed.Items {
+			if item.Seq < start || item.Seq >= end {
+				continue
+			}
+			sp := strings.TrimSpace(item.Speaker)
+			if sp == "" {
+				continue
+			}
+			out[item.Seq].SpeakerName = sp
+			if !seenSpeaker[sp] {
+				seenSpeaker[sp] = true
+				knownSpeakers = append(knownSpeakers, sp)
+			}
+		}
+	}
+
+	return out
+}
+
 // BuildAndStoreChunks splits transcript segments into searchable chunks for FTS and optional pgvector embeddings.
 func (c *Client) BuildAndStoreChunks(ctx context.Context, userID, meetingID uuid.UUID, segments []db.TranscriptSegment) error {
 	if len(segments) == 0 {
