@@ -95,7 +95,7 @@ func (m *Manager) StopBot(meetingID uuid.UUID) bool {
 }
 
 // StartBot launches a Google Meet bot session asynchronously.
-func (m *Manager) StartBot(parentCtx context.Context, meeting *db.Meeting, botName string) error {
+func (m *Manager) StartBot(parentCtx context.Context, meeting *db.Meeting, botName, botStorageState string) error {
 	if runtime.GOOS != "linux" {
 		return errors.New("live Meet bot requires Linux + PulseAudio + Chromium (run via Docker image)")
 	}
@@ -140,13 +140,13 @@ func (m *Manager) StartBot(parentCtx context.Context, meeting *db.Meeting, botNa
 			<-m.sem
 		}()
 
-		m.runSession(ctx, sess, meeting, botName)
+		m.runSession(ctx, sess, meeting, botName, botStorageState)
 	}()
 
 	return nil
 }
 
-func (m *Manager) runSession(ctx context.Context, sess *runningSession, meeting *db.Meeting, botName string) {
+func (m *Manager) runSession(ctx context.Context, sess *runningSession, meeting *db.Meeting, botName, botStorageState string) {
 	shortID := strings.ReplaceAll(meeting.ID.String(), "-", "")[:12]
 	sinkName := "meet_" + shortID
 	profileDir := filepath.Join(os.TempDir(), "meet-profiles", shortID)
@@ -167,16 +167,21 @@ func (m *Manager) runSession(ctx context.Context, sess *runningSession, meeting 
 	defer unloadPulseModule(moduleID)
 
 	// 2. Spawn Node.js Playwright Meet bot
-	botCmd := exec.CommandContext(
-		ctx,
-		"node",
+	botArgs := []string{
 		m.cfg.BotScriptPath,
 		"--url", meeting.MeetURL,
 		"--name", botName,
 		"--profile-dir", profileDir,
 		"--join-timeout-ms", fmt.Sprintf("%d", m.cfg.BotJoinTimeoutSec*1000),
 		"--max-duration-ms", fmt.Sprintf("%d", m.cfg.BotMaxDurationMin*60*1000),
-	)
+	}
+	if strings.TrimSpace(botStorageState) != "" {
+		cookiesPath := filepath.Join(profileDir, "cookies.json")
+		if err := os.WriteFile(cookiesPath, []byte(botStorageState), 0o600); err == nil {
+			botArgs = append(botArgs, "--cookies-file", cookiesPath)
+		}
+	}
+	botCmd := exec.CommandContext(ctx, "node", botArgs...)
 	botCmd.Env = append(os.Environ(), "PULSE_SINK="+sinkName)
 
 	stdout, err := botCmd.StdoutPipe()

@@ -143,7 +143,7 @@ func (p *Processor) dispatchDueMeetings(ctx context.Context) {
 			botName = p.cfg.DefaultBotName
 		}
 		p.log.Info("auto-joining scheduled meeting", "meeting_id", m.ID, "title", m.Title)
-		if err := p.botMgr.StartBot(ctx, &m, botName); err != nil {
+		if err := p.botMgr.StartBot(ctx, &m, botName, user.BotStorageState); err != nil {
 			p.log.Warn("auto-join start bot failed", "meeting_id", m.ID, "err", err)
 			_ = p.store.UpdateMeetingStatus(ctx, m.ID, "failed", err.Error())
 		}

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from "react";
-import { Calendar, Check, RefreshCw, Unlink } from "lucide-react";
+import { Calendar, Check, KeyRound, RefreshCw, Trash2, Unlink } from "lucide-react";
 import { api } from "../api";
 import type { Capabilities, User } from "../types";
 
@@ -14,6 +14,8 @@ export function SettingsView({ user, caps, onUserUpdated }: Props) {
   const [botName, setBotName] = useState(user.bot_name);
   const [lang, setLang] = useState(user.preferred_language);
   const [autoJoin, setAutoJoin] = useState(user.auto_join_enabled);
+  const [cookiesText, setCookiesText] = useState("");
+  const [savingSession, setSavingSession] = useState(false);
   const [saving, setSaving] = useState(false);
   const [msg, setMsg] = useState("");
 
@@ -60,6 +62,28 @@ export function SettingsView({ user, caps, onUserUpdated }: Props) {
     await api.calendarDisconnect();
     onUserUpdated({ ...user, google_connected: false });
     setMsg("Google Calendar disconnected.");
+  }
+
+  async function saveBotSession(e: FormEvent) {
+    e.preventDefault();
+    setSavingSession(true);
+    setMsg("");
+    try {
+      const updated = await api.updateBotSession(cookiesText);
+      onUserUpdated(updated);
+      setCookiesText("");
+      setMsg("Bot Google session saved.");
+    } catch (err) {
+      setMsg(err instanceof Error ? err.message : "Invalid cookies JSON");
+    } finally {
+      setSavingSession(false);
+    }
+  }
+
+  async function clearBotSession() {
+    const updated = await api.updateBotSession("");
+    onUserUpdated(updated);
+    setMsg("Bot Google session cleared (using guest mode).");
   }
 
   return (
@@ -186,6 +210,54 @@ export function SettingsView({ user, caps, onUserUpdated }: Props) {
             <Calendar className="w-4 h-4" /> Connect Google Calendar
           </button>
         )}
+      </div>
+
+      {/* Bot Google Cookies Session */}
+      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 p-6 space-y-3">
+        <div className="flex items-center justify-between">
+          <div>
+            <h2 className="text-base font-semibold text-white flex items-center gap-2">
+              <KeyRound className="w-4 h-4 text-emerald-400" /> Google Meet Bot Session (Optional)
+            </h2>
+            <p className="text-xs text-slate-400 mt-1">
+              If Google Meet blocks anonymous guests from your VPS IP, export cookies as JSON from a
+              logged-in Chrome tab on <code>meet.google.com</code> (e.g. via Cookie-Editor) and paste below.
+            </p>
+          </div>
+          {user.bot_session_saved && (
+            <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-xs text-emerald-300">
+              Saved
+            </span>
+          )}
+        </div>
+
+        <form onSubmit={saveBotSession} className="space-y-3">
+          <textarea
+            rows={4}
+            value={cookiesText}
+            onChange={(e) => setCookiesText(e.target.value)}
+            placeholder='Paste cookies JSON array [...] or Playwright storageState {"cookies":[...]}'
+            className="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 text-xs font-mono text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+          />
+          <div className="flex flex-wrap gap-2">
+            <button
+              type="submit"
+              disabled={savingSession || !cookiesText.trim()}
+              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950 cursor-pointer"
+            >
+              {savingSession ? "Saving..." : "Save Bot Session"}
+            </button>
+            {user.bot_session_saved && (
+              <button
+                type="button"
+                onClick={clearBotSession}
+                className="rounded-lg border border-rose-500/30 bg-rose-500/10 hover:bg-rose-500/20 px-3 py-2 text-xs font-medium text-rose-300 inline-flex items-center gap-1.5 cursor-pointer"
+              >
+                <Trash2 className="w-3.5 h-3.5" /> Clear Session
+              </button>
+            )}
+          </div>
+        </form>
       </div>
     </div>
   );

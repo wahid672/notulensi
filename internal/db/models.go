@@ -18,6 +18,8 @@ type User struct {
 	GoogleAccessToken  string     `json:"-"`
 	GoogleTokenExpiry  *time.Time `json:"-"`
 	GoogleConnected    bool       `json:"google_connected"`
+	BotStorageState    string     `json:"-"`
+	BotSessionSaved    bool       `json:"bot_session_saved"`
 	CreatedAt          time.Time  `json:"created_at"`
 	UpdatedAt          time.Time  `json:"updated_at"`
 }

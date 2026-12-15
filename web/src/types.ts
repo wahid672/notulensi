@@ -6,6 +6,7 @@ export interface User {
   auto_join_enabled: boolean;
   preferred_language: string;
   google_connected: boolean;
+  bot_session_saved: boolean;
 }
 
 export interface Capabilities {

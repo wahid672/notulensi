@@ -58,7 +58,7 @@ func (s *Store) CreateUser(ctx context.Context, email, name, passwordHash, defau
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, name, password_hash, bot_name, auto_join_enabled, preferred_language,
-		       google_refresh_token, google_access_token, google_token_expiry, created_at, updated_at
+		       google_refresh_token, google_access_token, google_token_expiry, bot_storage_state, created_at, updated_at
 		FROM users WHERE email = $1
 	`, strings.ToLower(strings.TrimSpace(email))))
 }
@@ -66,7 +66,7 @@ func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error)
 func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx, `
 		SELECT id, email, name, password_hash, bot_name, auto_join_enabled, preferred_language,
-		       google_refresh_token, google_access_token, google_token_expiry, created_at, updated_at
+		       google_refresh_token, google_access_token, google_token_expiry, bot_storage_state, created_at, updated_at
 		FROM users WHERE id = $1
 	`, id))
 }
@@ -74,7 +74,7 @@ func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (*User, error) {
 func (s *Store) ListGoogleConnectedUsers(ctx context.Context) ([]User, error) {
 	rows, err := s.pool.Query(ctx, `
 		SELECT id, email, name, password_hash, bot_name, auto_join_enabled, preferred_language,
-		       google_refresh_token, google_access_token, google_token_expiry, created_at, updated_at
+		       google_refresh_token, google_access_token, google_token_expiry, bot_storage_state, created_at, updated_at
 		FROM users
 		WHERE google_refresh_token <> '' AND auto_join_enabled = TRUE
 	`)
@@ -120,6 +120,14 @@ func (s *Store) UpdateUserGoogleTokens(ctx context.Context, userID uuid.UUID, ac
 	return err
 }
 
+func (s *Store) UpdateUserBotSession(ctx context.Context, userID uuid.UUID, storageState string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE users SET bot_storage_state = $2, updated_at = NOW()
+		WHERE id = $1
+	`, userID, storageState)
+	return err
+}
+
 func (s *Store) DisconnectGoogle(ctx context.Context, userID uuid.UUID) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE users
@@ -146,12 +154,13 @@ func scanUserRow(row rowScanner) (*User, error) {
 	err := row.Scan(
 		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.BotName, &u.AutoJoinEnabled,
 		&u.PreferredLanguage, &u.GoogleRefreshToken, &u.GoogleAccessToken, &u.GoogleTokenExpiry,
-		&u.CreatedAt, &u.UpdatedAt,
+		&u.BotStorageState, &u.CreatedAt, &u.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
 	}
 	u.GoogleConnected = u.GoogleRefreshToken != ""
+	u.BotSessionSaved = strings.TrimSpace(u.BotStorageState) != ""
 	return &u, nil
 }
 

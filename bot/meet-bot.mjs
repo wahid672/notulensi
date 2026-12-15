@@ -8,6 +8,7 @@ function parseArgs() {
     url: process.env.MEET_URL || "",
     name: process.env.BOT_NAME || "Notulensi Bot",
     profileDir: process.env.BOT_PROFILE_DIR || `/tmp/meet-profiles/default-${Date.now()}`,
+    cookiesFile: process.env.BOT_COOKIES_FILE || "",
     joinTimeoutMs: Number(process.env.BOT_JOIN_TIMEOUT_MS || 300_000),
     maxDurationMs: Number(process.env.BOT_MAX_DURATION_MS || 10_800_000),
     lonelyTimeoutMs: Number(process.env.BOT_LONELY_TIMEOUT_MS || 60_000),
@@ -18,6 +19,7 @@ function parseArgs() {
     if (k === "--url" && v) out.url = v;
     if (k === "--name" && v) out.name = v;
     if (k === "--profile-dir" && v) out.profileDir = v;
+    if (k === "--cookies-file" && v) out.cookiesFile = v;
     if (k === "--join-timeout-ms" && v) out.joinTimeoutMs = Number(v);
     if (k === "--max-duration-ms" && v) out.maxDurationMs = Number(v);
     if (k === "--lonely-timeout-ms" && v) out.lonelyTimeoutMs = Number(v);
@@ -116,8 +118,6 @@ async function main() {
       ],
       viewport: { width: 1280, height: 720 },
       permissions: ["microphone", "camera"],
-      userAgent:
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
     };
     try {
       context = await chromium.launchPersistentContext(cfg.profileDir, {
@@ -129,6 +129,40 @@ async function main() {
     }
 
     const page = context.pages()[0] || (await context.newPage());
+
+    if (cfg.cookiesFile && fs.existsSync(cfg.cookiesFile)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(cfg.cookiesFile, "utf8"));
+        const rawCookies = Array.isArray(raw) ? raw : Array.isArray(raw?.cookies) ? raw.cookies : [];
+        const normalized = rawCookies
+          .filter((c) => c && c.name && c.value !== undefined && c.domain)
+          .map((c) => {
+            const ss = String(c.sameSite || "").toLowerCase();
+            let sameSite = "Lax";
+            if (ss === "none" || ss === "no_restriction") sameSite = "None";
+            else if (ss === "strict") sameSite = "Strict";
+            const outCookie = {
+              name: String(c.name),
+              value: String(c.value),
+              domain: String(c.domain),
+              path: String(c.path || "/"),
+              httpOnly: Boolean(c.httpOnly),
+              secure: Boolean(c.secure || sameSite === "None"),
+              sameSite,
+            };
+            const exp = Number(c.expirationDate ?? c.expires);
+            if (Number.isFinite(exp) && exp > 0) {
+              outCookie.expires = exp;
+            }
+            return outCookie;
+          });
+        if (normalized.length > 0) {
+          await context.addCookies(normalized);
+        }
+      } catch (cookieErr) {
+        console.error("[meet-bot] failed to load cookies:", cookieErr?.message || cookieErr);
+      }
+    }
 
     await page.addInitScript(() => {
       Object.defineProperty(navigator, "webdriver", { get: () => undefined });
@@ -342,16 +376,22 @@ async function main() {
       }
 
       const denied = await page.evaluate(() => {
-        const txt = (document.body?.innerText || "").toLowerCase();
-        return (
-          txt.includes("you can't join this video call") ||
-          txt.includes("denied your request") ||
-          txt.includes("anda tidak dapat bergabung") ||
-          txt.includes("no one responded")
-        );
+        const txt = (document.body?.innerText || "").trim();
+        const lower = txt.toLowerCase();
+        const matched =
+          lower.includes("you can't join this video call") ||
+          lower.includes("denied your request") ||
+          lower.includes("anda tidak dapat bergabung") ||
+          lower.includes("no one responded");
+        return {
+          matched,
+          snippet: txt.replace(/\s+/g, " ").slice(0, 260),
+        };
       });
-      if (denied) {
-        emit({ event: "error", message: "Entry denied or meeting ended before admission" });
+      if (denied.matched) {
+        const msg = `Entry denied or ended (${denied.snippet})`;
+        console.error("[meet-bot]", msg);
+        emit({ event: "error", message: msg });
         await shutdown("entry_denied");
         return;
       }

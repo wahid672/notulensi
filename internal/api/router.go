@@ -80,6 +80,7 @@ func (s *Server) Router() http.Handler {
 
 			r.Get("/me", s.handleMe)
 			r.Put("/me/settings", s.handleUpdateSettings)
+			r.Put("/me/bot-session", s.handleUpdateBotSession)
 
 			r.Get("/calendar/auth-url", s.handleCalendarAuthURL)
 			r.Post("/calendar/sync", s.handleCalendarSync)
@@ -261,6 +262,31 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, user)
 }
 
+func (s *Server) handleUpdateBotSession(w http.ResponseWriter, r *http.Request) {
+	uid, _ := auth.UserIDFromContext(r.Context())
+	var req struct {
+		CookiesJSON string `json:"cookies_json"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
+		return
+	}
+	trimmed := strings.TrimSpace(req.CookiesJSON)
+	if trimmed != "" {
+		var js any
+		if err := json.Unmarshal([]byte(trimmed), &js); err != nil {
+			writeError(w, http.StatusBadRequest, "cookies_json must be valid JSON")
+			return
+		}
+	}
+	if err := s.store.UpdateUserBotSession(r.Context(), uid, trimmed); err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	user, _ := s.store.GetUserByID(r.Context(), uid)
+	writeJSON(w, http.StatusOK, user)
+}
+
 func (s *Server) handleCalendarAuthURL(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
 	authURL, err := s.calendar.AuthURL(uid)
@@ -379,7 +405,7 @@ func (s *Server) handleJoinMeeting(w http.ResponseWriter, r *http.Request) {
 		botName = user.BotName
 	}
 
-	if err := s.processor.BotManager().StartBot(context.Background(), m, botName); err != nil {
+	if err := s.processor.BotManager().StartBot(context.Background(), m, botName, user.BotStorageState); err != nil {
 		_ = s.store.UpdateMeetingStatus(r.Context(), m.ID, "failed", err.Error())
 		m.Status = "failed"
 		m.ErrorMessage = err.Error()

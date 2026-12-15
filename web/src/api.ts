@@ -74,6 +74,11 @@ export const api = {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
+  updateBotSession: (cookiesJson: string) =>
+    request<User>("/api/me/bot-session", {
+      method: "PUT",
+      body: JSON.stringify({ cookies_json: cookiesJson }),
+    }),
   calendarAuthUrl: () => request<{ url: string }>("/api/calendar/auth-url"),
   calendarSync: () =>
     request<{ synced: number }>("/api/calendar/sync", { method: "POST" }),
