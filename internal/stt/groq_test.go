@@ -91,3 +91,15 @@ func TestGroqClientAutoRotatesOn413And429(t *testing.T) {
 		t.Fatalf("unexpected result or call count: res=%+v calls=%d", res, calls)
 	}
 }
+
+func TestParseDurationHelpers(t *testing.T) {
+	if v := parsePositiveSeconds("N/A\n"); v != 0 {
+		t.Fatalf("expected 0 for N/A, got %v", v)
+	}
+	if v := parsePositiveSeconds("1897.42\n"); v != 1897.42 {
+		t.Fatalf("expected 1897.42, got %v", v)
+	}
+	if v := parseLastFFmpegTime("size=N/A time=00:31:37.12 bitrate=N/A"); v < 1897 || v > 1898 {
+		t.Fatalf("expected ~1897.12s, got %v", v)
+	}
+}
