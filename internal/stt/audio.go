@@ -141,7 +141,7 @@ func PrepareChunks(ctx context.Context, audioPath string) ([]AudioChunk, func(),
 		}
 	}
 
-	// Split into 10-minute (600s) Opus segments so each chunk stays safely under Groq's 1800s/hr ASPH limit
+	// Split into 10-minute (600s) Opus segments with reset_timestamps=1 so Ogg granule positions start at 0
 	pattern := filepath.Join(tmpDir, "part_%03d.ogg")
 	cmd := exec.CommandContext(
 		ctx,
@@ -149,6 +149,7 @@ func PrepareChunks(ctx context.Context, audioPath string) ([]AudioChunk, func(),
 		"-i", normalized,
 		"-f", "segment",
 		"-segment_time", strconv.Itoa(maxGroqChunkDurationSec),
+		"-reset_timestamps", "1",
 		"-ac", "1",
 		"-ar", "16000",
 		"-c:a", "libopus",
@@ -171,12 +172,19 @@ func PrepareChunks(ctx context.Context, audioPath string) ([]AudioChunk, func(),
 	var chunks []AudioChunk
 	var offset float64
 	for _, p := range matches {
+		pInfo, statErr := os.Stat(p)
+		if statErr != nil || pInfo.Size() < 512 {
+			continue
+		}
+		partDur := ProbeDuration(ctx, p)
+		if partDur > 0 && partDur < 0.5 && len(chunks) > 0 {
+			continue
+		}
 		chunks = append(chunks, AudioChunk{
 			Path:      p,
 			OffsetSec: offset,
 			Cleanup:   true,
 		})
-		partDur := ProbeDuration(ctx, p)
 		if partDur <= 0 {
 			partDur = float64(maxGroqChunkDurationSec)
 		}
