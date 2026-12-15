@@ -137,9 +137,10 @@ async function main() {
 
     await page.goto(cfg.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
 
-    const preJoinDeadline = Date.now() + 30_000;
+    const preJoinDeadline = Date.now() + 45_000;
     let micMuted = false;
     let camMuted = false;
+    let guestClicked = false;
     let nameFilled = false;
     let clickedJoin = false;
     let alreadyInCall = false;
@@ -231,6 +232,25 @@ async function main() {
         );
       }
 
+      if (!guestClicked) {
+        guestClicked = await clickFirstMatching(
+          page,
+          [
+            'button:has-text("Continue as guest")',
+            'div[role="button"]:has-text("Continue as guest")',
+            'span:has-text("Continue as guest")',
+            'button:has-text("Lanjutkan sebagai tamu")',
+            'div[role="button"]:has-text("Lanjutkan sebagai tamu")',
+            'span:has-text("Lanjutkan sebagai tamu")',
+          ],
+          400
+        );
+        if (guestClicked) {
+          await sleep(1000);
+          continue;
+        }
+      }
+
       if (!nameFilled) {
         for (const sel of nameSelectors) {
           try {
@@ -247,7 +267,7 @@ async function main() {
         }
       }
 
-      // Check explicit block/error messages from Meet
+      // Check explicit block/error messages from Meet (do not false-positive when "Continue as guest" is shown)
       const pageState = await page.evaluate(() => {
         const txt = (document.body?.innerText || "").trim();
         const lower = txt.toLowerCase();
@@ -256,8 +276,8 @@ async function main() {
           blocked:
             lower.includes("you can't join this video call") ||
             lower.includes("anda tidak dapat bergabung") ||
-            lower.includes("sign in to join") ||
-            lower.includes("masuk untuk bergabung"),
+            lower.includes("this meeting is full") ||
+            lower.includes("check your meeting code"),
         };
       });
 
