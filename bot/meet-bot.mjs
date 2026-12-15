@@ -157,7 +157,31 @@ async function main() {
             return outCookie;
           });
         if (normalized.length > 0) {
-          await context.addCookies(normalized);
+          let loaded = 0;
+          for (const cookie of normalized) {
+            try {
+              if (cookie.name.startsWith("__Host-")) {
+                const host = cookie.domain.replace(/^\./, "");
+                await context.addCookies([
+                  {
+                    name: cookie.name,
+                    value: cookie.value,
+                    url: `https://${host}/`,
+                    httpOnly: cookie.httpOnly,
+                    secure: true,
+                    sameSite: cookie.sameSite,
+                    ...(cookie.expires ? { expires: cookie.expires } : {}),
+                  },
+                ]);
+              } else {
+                await context.addCookies([cookie]);
+              }
+              loaded++;
+            } catch {
+              // skip individual incompatible cookie without failing the batch
+            }
+          }
+          console.error(`[meet-bot] loaded ${loaded}/${normalized.length} cookies`);
         }
       } catch (cookieErr) {
         console.error("[meet-bot] failed to load cookies:", cookieErr?.message || cookieErr);
