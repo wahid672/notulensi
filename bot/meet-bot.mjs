@@ -99,7 +99,7 @@ async function main() {
   });
 
   try {
-    context = await chromium.launchPersistentContext(cfg.profileDir, {
+    const launchOpts = {
       headless: true,
       args: [
         "--no-sandbox",
@@ -109,14 +109,24 @@ async function main() {
         "--use-fake-ui-for-media-stream",
         "--use-fake-device-for-media-stream",
         "--autoplay-policy=no-user-gesture-required",
+        "--use-gl=angle",
+        "--use-angle=swiftshader",
         "--window-size=1280,720",
         "--lang=en-US",
       ],
       viewport: { width: 1280, height: 720 },
       permissions: ["microphone", "camera"],
       userAgent:
-        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36",
-    });
+        "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Safari/537.36",
+    };
+    try {
+      context = await chromium.launchPersistentContext(cfg.profileDir, {
+        ...launchOpts,
+        channel: "chromium",
+      });
+    } catch {
+      context = await chromium.launchPersistentContext(cfg.profileDir, launchOpts);
+    }
 
     const page = context.pages()[0] || (await context.newPage());
 
@@ -126,88 +136,174 @@ async function main() {
     });
 
     await page.goto(cfg.url, { waitUntil: "domcontentloaded", timeout: 45_000 });
-    await sleep(3000);
 
-    // Dismiss any initial modal ("Got it", "Continue without microphone and camera", etc.)
-    await clickFirstMatching(
-      page,
-      [
-        'button:has-text("Got it")',
-        'button:has-text("Mengerti")',
-        'button:has-text("Dismiss")',
-        'button:has-text("Continue without")',
-      ],
-      1200
-    );
+    const preJoinDeadline = Date.now() + 30_000;
+    let micMuted = false;
+    let camMuted = false;
+    let nameFilled = false;
+    let clickedJoin = false;
+    let alreadyInCall = false;
 
-    // Mute mic and camera on pre-join screen if toggled on
-    await clickFirstMatching(
-      page,
-      [
-        'div[role="button"][aria-label*="Turn off microphone" i]',
-        'button[aria-label*="Turn off microphone" i]',
-        'div[role="button"][aria-label*="Nonaktifkan mikrofon" i]',
-        'button[aria-label*="Nonaktifkan mikrofon" i]',
-      ],
-      1000
-    );
-    await clickFirstMatching(
-      page,
-      [
-        'div[role="button"][aria-label*="Turn off camera" i]',
-        'button[aria-label*="Turn off camera" i]',
-        'div[role="button"][aria-label*="Nonaktifkan kamera" i]',
-        'button[aria-label*="Nonaktifkan kamera" i]',
-      ],
-      1000
-    );
+    const joinSelectors = [
+      'button:has-text("Ask to join")',
+      'div[role="button"]:has-text("Ask to join")',
+      'span:has-text("Ask to join")',
+      'button:has-text("Join now")',
+      'div[role="button"]:has-text("Join now")',
+      'span:has-text("Join now")',
+      'button:has-text("Minta bergabung")',
+      'span:has-text("Minta bergabung")',
+      'button:has-text("Gabung sekarang")',
+      'span:has-text("Gabung sekarang")',
+    ];
 
-    // Fill guest name if prompted
     const nameSelectors = [
       'input[placeholder*="Your name" i]',
       'input[aria-label*="Your name" i]',
       'input[placeholder*="Nama Anda" i]',
       'input[aria-label*="Nama Anda" i]',
+      'input[placeholder*="name" i]',
       'input[type="text"]',
     ];
-    for (const sel of nameSelectors) {
-      try {
-        const input = page.locator(sel).first();
-        if (await input.isVisible({ timeout: 1200 })) {
-          await input.fill(cfg.name);
-          break;
-        }
-      } catch {
-        // continue
+
+    while (!stopping && Date.now() < preJoinDeadline) {
+      const curUrl = page.url();
+      if (curUrl.includes("accounts.google.com")) {
+        emit({
+          event: "error",
+          message:
+            "Google Meet redirected to sign-in. Set Host Controls -> Meeting Access to 'Open' so guests can join.",
+        });
+        await shutdown("signin_required");
+        return;
       }
+
+      // Check if already admitted directly
+      const inCallNow = await page.evaluate(() =>
+        Boolean(
+          document.querySelector(
+            'button[aria-label*="Leave call" i], button[aria-label*="Keluar dari panggilan" i], button[aria-label*="Keluar" i]'
+          )
+        )
+      );
+      if (inCallNow) {
+        alreadyInCall = true;
+        clickedJoin = true;
+        break;
+      }
+
+      // Dismiss popups if present
+      await clickFirstMatching(
+        page,
+        [
+          'button:has-text("Got it")',
+          'button:has-text("Mengerti")',
+          'button:has-text("Dismiss")',
+          'button:has-text("Continue without")',
+          'button:has-text("Lanjutkan tanpa")',
+        ],
+        300
+      );
+
+      if (!micMuted) {
+        micMuted = await clickFirstMatching(
+          page,
+          [
+            'div[role="button"][aria-label*="Turn off microphone" i]',
+            'button[aria-label*="Turn off microphone" i]',
+            'div[role="button"][aria-label*="Nonaktifkan mikrofon" i]',
+            'button[aria-label*="Nonaktifkan mikrofon" i]',
+          ],
+          300
+        );
+      }
+
+      if (!camMuted) {
+        camMuted = await clickFirstMatching(
+          page,
+          [
+            'div[role="button"][aria-label*="Turn off camera" i]',
+            'button[aria-label*="Turn off camera" i]',
+            'div[role="button"][aria-label*="Nonaktifkan kamera" i]',
+            'button[aria-label*="Nonaktifkan kamera" i]',
+          ],
+          300
+        );
+      }
+
+      if (!nameFilled) {
+        for (const sel of nameSelectors) {
+          try {
+            const input = page.locator(sel).first();
+            if (await input.isVisible({ timeout: 250 })) {
+              await input.fill(cfg.name);
+              nameFilled = true;
+              await sleep(400);
+              break;
+            }
+          } catch {
+            // continue
+          }
+        }
+      }
+
+      // Check explicit block/error messages from Meet
+      const pageState = await page.evaluate(() => {
+        const txt = (document.body?.innerText || "").trim();
+        const lower = txt.toLowerCase();
+        return {
+          snippet: txt.replace(/\s+/g, " ").slice(0, 260),
+          blocked:
+            lower.includes("you can't join this video call") ||
+            lower.includes("anda tidak dapat bergabung") ||
+            lower.includes("sign in to join") ||
+            lower.includes("masuk untuk bergabung"),
+        };
+      });
+
+      if (pageState.blocked) {
+        emit({
+          event: "error",
+          message: `Google Meet blocked guest join: ${pageState.snippet}`,
+        });
+        await shutdown("guest_blocked");
+        return;
+      }
+
+      // Try clicking Join / Ask to join once visible and enabled
+      for (const sel of joinSelectors) {
+        try {
+          const loc = page.locator(sel).first();
+          if (await loc.isVisible({ timeout: 250 })) {
+            const disabled = await loc.getAttribute("aria-disabled").catch(() => null);
+            if (disabled === "true") continue;
+            await loc.click({ timeout: 2000 });
+            clickedJoin = true;
+            break;
+          }
+        } catch {
+          // try next selector
+        }
+      }
+      if (clickedJoin) break;
+
+      await sleep(700);
     }
 
-    await sleep(500);
-
-    // Click Join / Ask to join
-    const clickedJoin = await clickFirstMatching(
-      page,
-      [
-        'button:has-text("Ask to join")',
-        'button:has-text("Join now")',
-        'button:has-text("Minta bergabung")',
-        'button:has-text("Gabung sekarang")',
-        'button:has-text("Join")',
-        'button:has-text("Gabung")',
-      ],
-      2500
-    );
-
     if (!clickedJoin) {
-      emit({
-        event: "error",
-        message: "Could not find Join / Ask to join button (meeting may require Google sign-in)",
-      });
+      const diag = await page
+        .evaluate(() => (document.body?.innerText || "").replace(/\s+/g, " ").trim().slice(0, 260))
+        .catch(() => "");
+      const msg = `Could not find Join / Ask to join button (url=${page.url()}, text="${diag}")`;
+      console.error("[meet-bot]", msg);
+      emit({ event: "error", message: msg });
       await shutdown("join_button_not_found");
       return;
     }
 
-    emit({ event: "waiting_room" });
+    if (!alreadyInCall) {
+      emit({ event: "waiting_room" });
+    }
 
     // Wait until Leave Call button is visible (meaning bot is admitted into the call)
     const joinDeadline = Date.now() + cfg.joinTimeoutMs;

@@ -201,7 +201,7 @@ func (m *Manager) runSession(ctx context.Context, sess *runningSession, meeting 
 	go func() {
 		sc := bufio.NewScanner(stderr)
 		for sc.Scan() {
-			m.log.Debug("bot stderr", "meeting_id", meeting.ID, "line", sc.Text())
+			m.log.Info("bot stderr", "meeting_id", meeting.ID, "line", sc.Text())
 		}
 	}()
 
