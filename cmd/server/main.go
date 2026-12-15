@@ -12,8 +12,7 @@ import (
 
 	"github.com/notulensi/notulensi/internal/ai"
 	"github.com/notulensi/notulensi/internal/api"
-	"github.com/notulensi/notulensi/internal/bot"
-	"github.com/notulensi/notulensi/internal/calendar"
+	"github.com/notulensi/notulensi/internal/auth"
 	"github.com/notulensi/notulensi/internal/config"
 	"github.com/notulensi/notulensi/internal/db"
 	"github.com/notulensi/notulensi/internal/pipeline"
@@ -23,10 +22,6 @@ import (
 func main() {
 	log := slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo}))
 	cfg := config.Load()
-
-	if cfg.GroqAPIKey == "" {
-		log.Warn("GROQ_API_KEY is empty — transcription and summarization will fail until configured")
-	}
 
 	rootCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
@@ -39,15 +34,24 @@ func main() {
 	defer pool.Close()
 
 	store := db.NewStore(pool)
+
+	if cfg.SuperAdminEmail != "" && cfg.SuperAdminPassword != "" {
+		hash, err := auth.HashPassword(cfg.SuperAdminPassword)
+		if err != nil {
+			log.Error("hash super admin password failed", "err", err)
+			os.Exit(1)
+		}
+		if err := store.EnsureSuperAdmin(rootCtx, cfg.SuperAdminEmail, cfg.SuperAdminName, hash); err != nil {
+			log.Error("seed super admin failed", "err", err)
+			os.Exit(1)
+		}
+		log.Info("super admin ensured", "email", cfg.SuperAdminEmail)
+	}
+
 	groqClient := stt.NewGroqClient(cfg.GroqAPIKey, cfg.GroqSTTModel)
 	aiClient := ai.NewClient(cfg, store)
-	calSvc := calendar.NewService(cfg, store, log)
 	proc := pipeline.NewProcessor(cfg, store, groqClient, aiClient, log)
-	loginMgr := bot.NewLoginManager(cfg, store, log)
-	srv := api.NewServer(cfg, store, groqClient, aiClient, calSvc, proc, loginMgr, log)
-
-	go calSvc.StartSyncLoop(rootCtx)
-	go proc.StartAutoJoinLoop(rootCtx)
+	srv := api.NewServer(cfg, store, groqClient, aiClient, proc, log)
 
 	httpSrv := &http.Server{
 		Addr:              ":" + cfg.Port,

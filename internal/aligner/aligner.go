@@ -5,14 +5,20 @@ import (
 	"strings"
 
 	"github.com/google/uuid"
-	"github.com/notulensi/notulensi/internal/bot"
 	"github.com/notulensi/notulensi/internal/db"
 	"github.com/notulensi/notulensi/internal/stt"
 )
 
-// Align matches Groq Whisper timestamped segments with Google Meet DOM active-speaker spans
+// SpeakerSpan represents a period when a specific participant was actively speaking.
+type SpeakerSpan struct {
+	Speaker  string  `json:"speaker"`
+	StartSec float64 `json:"start_sec"`
+	EndSec   float64 `json:"end_sec"`
+}
+
+// Align matches Groq Whisper timestamped segments with active-speaker spans
 // and merges tightly consecutive utterances from the same speaker for readability.
-func Align(meetingID uuid.UUID, raw []stt.Segment, spans []bot.SpeakerSpan) []db.TranscriptSegment {
+func Align(meetingID uuid.UUID, raw []stt.Segment, spans []SpeakerSpan) []db.TranscriptSegment {
 	if len(raw) == 0 {
 		return nil
 	}
@@ -56,7 +62,7 @@ func Align(meetingID uuid.UUID, raw []stt.Segment, spans []bot.SpeakerSpan) []db
 	return merged
 }
 
-func pickSpeaker(start, end float64, spans []bot.SpeakerSpan) string {
+func pickSpeaker(start, end float64, spans []SpeakerSpan) string {
 	if len(spans) == 0 {
 		return "Speaker"
 	}
@@ -74,7 +80,6 @@ func pickSpeaker(start, end float64, spans []bot.SpeakerSpan) string {
 		return bestSpeaker
 	}
 
-	// Fallback: nearest speaker within 2.5 seconds of segment midpoint
 	mid := (start + end) / 2
 	bestDist := 2.5
 	for _, sp := range spans {

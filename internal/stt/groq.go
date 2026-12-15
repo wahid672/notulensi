@@ -55,9 +55,14 @@ func (c *GroqClient) Configured() bool {
 }
 
 // TranscribeFile splits oversized audio if needed and transcribes via Groq Whisper API.
-func (c *GroqClient) TranscribeFile(ctx context.Context, audioPath, language string) (*TranscriptionResult, error) {
-	if !c.Configured() {
-		return nil, errors.New("GROQ_API_KEY is not configured")
+// If apiKeyOverride is non-empty, it takes precedence over the server fallback key.
+func (c *GroqClient) TranscribeFile(ctx context.Context, apiKeyOverride, audioPath, language string) (*TranscriptionResult, error) {
+	key := strings.TrimSpace(apiKeyOverride)
+	if key == "" {
+		key = c.apiKey
+	}
+	if key == "" {
+		return nil, errors.New("Groq API key is not configured (set your Groq API Key in Settings)")
 	}
 
 	chunks, cleanup, err := PrepareChunks(ctx, audioPath)
@@ -70,7 +75,7 @@ func (c *GroqClient) TranscribeFile(ctx context.Context, audioPath, language str
 	var fullText strings.Builder
 
 	for _, ch := range chunks {
-		part, err := c.transcribeChunkWithRetry(ctx, ch.Path, language)
+		part, err := c.transcribeChunkWithRetry(ctx, key, ch.Path, language)
 		if err != nil {
 			return nil, err
 		}
@@ -109,10 +114,10 @@ func (c *GroqClient) TranscribeFile(ctx context.Context, audioPath, language str
 	return merged, nil
 }
 
-func (c *GroqClient) transcribeChunkWithRetry(ctx context.Context, filePath, language string) (*TranscriptionResult, error) {
+func (c *GroqClient) transcribeChunkWithRetry(ctx context.Context, apiKey, filePath, language string) (*TranscriptionResult, error) {
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
-		res, retryAfter, retryable, err := c.transcribeChunk(ctx, filePath, language)
+		res, retryAfter, retryable, err := c.transcribeChunk(ctx, apiKey, filePath, language)
 		if err == nil {
 			return res, nil
 		}
@@ -133,7 +138,7 @@ func (c *GroqClient) transcribeChunkWithRetry(ctx context.Context, filePath, lan
 	return nil, lastErr
 }
 
-func (c *GroqClient) transcribeChunk(ctx context.Context, filePath, language string) (*TranscriptionResult, time.Duration, bool, error) {
+func (c *GroqClient) transcribeChunk(ctx context.Context, apiKey, filePath, language string) (*TranscriptionResult, time.Duration, bool, error) {
 	f, err := os.Open(filePath)
 	if err != nil {
 		return nil, 0, false, err
@@ -166,7 +171,7 @@ func (c *GroqClient) transcribeChunk(ctx context.Context, filePath, language str
 	if err != nil {
 		return nil, 0, false, err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.apiKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", writer.FormDataContentType())
 
 	resp, err := c.httpClient.Do(req)

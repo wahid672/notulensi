@@ -25,9 +25,6 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
-    shm_size: "2gb" # Wajib untuk Chromium agar tidak crash saat menjalankan Google Meet
-    # Tidak perlu expose port ke publik jika diakses lewat Caddy di caddy_net.
-    # Untuk akses lokal di VPS (mis. curl localhost:8080), port dibind ke 127.0.0.1 saja:
     ports:
       - "127.0.0.1:${APP_PORT:-8080}:8080"
     networks:
@@ -39,29 +36,23 @@ services:
       JWT_SECRET: ${JWT_SECRET:-please-change-this-to-a-long-random-secret-key}
       APP_BASE_URL: ${APP_BASE_URL:-https://notulensi.wahidalimudin.web.id}
       ALLOW_SIGNUP: ${ALLOW_SIGNUP:-true}
+      AUDIO_DIR: /data/audio
 
-      # Groq API (1 API key cukup untuk Whisper STT + LLM Summary/Ask AI)
+      # Super Admin Account (auto-seeded on startup)
+      SUPER_ADMIN_EMAIL: ${SUPER_ADMIN_EMAIL:-}
+      SUPER_ADMIN_PASSWORD: ${SUPER_ADMIN_PASSWORD:-}
+      SUPER_ADMIN_NAME: ${SUPER_ADMIN_NAME:-Super Admin}
+
+      # Groq Default Models & Optional Fallback Key (set per-user key in Settings)
       GROQ_API_KEY: ${GROQ_API_KEY:-}
       GROQ_STT_MODEL: ${GROQ_STT_MODEL:-whisper-large-v3-turbo}
       LLM_BASE_URL: ${LLM_BASE_URL:-https://api.groq.com/openai/v1}
-      LLM_API_KEY: ${LLM_API_KEY:-}
       LLM_MODEL: ${LLM_MODEL:-openai/gpt-oss-120b}
 
-      # Optional: Embedding provider untuk pgvector cross-meeting semantic search
+      # Optional: Embedding provider for pgvector cross-meeting semantic search
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
       EMBEDDING_MODEL: ${EMBEDDING_MODEL:-}
-
-      # Optional: Google Calendar OAuth2 (untuk Auto-Join otomatis dari kalender)
-      GOOGLE_CLIENT_ID: ${GOOGLE_CLIENT_ID:-}
-      GOOGLE_CLIENT_SECRET: ${GOOGLE_CLIENT_SECRET:-}
-
-      # Bot Settings
-      MAX_CONCURRENT_BOTS: ${MAX_CONCURRENT_BOTS:-2}
-      DEFAULT_BOT_NAME: ${DEFAULT_BOT_NAME:-Notulensi Bot}
-      BOT_JOIN_TIMEOUT_SEC: ${BOT_JOIN_TIMEOUT_SEC:-300}
-      BOT_MAX_DURATION_MIN: ${BOT_MAX_DURATION_MIN:-180}
-      AUDIO_DIR: /data/audio
     volumes:
       - audio_data:/data/audio
 

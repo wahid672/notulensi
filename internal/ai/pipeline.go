@@ -41,16 +41,24 @@ func (c *Client) Configured() bool {
 	return c.cfg.LLMAPIKey != ""
 }
 
+func (c *Client) resolveKey(apiKeyOverride string) string {
+	if k := strings.TrimSpace(apiKeyOverride); k != "" {
+		return k
+	}
+	return c.cfg.LLMAPIKey
+}
+
 // Summarize produces structured notes (overview, key points, decisions, action items, topics).
-func (c *Client) Summarize(ctx context.Context, title, language string, segments []db.TranscriptSegment) (*db.MeetingSummary, error) {
+func (c *Client) Summarize(ctx context.Context, apiKeyOverride, title, language string, segments []db.TranscriptSegment) (*db.MeetingSummary, error) {
 	if len(segments) == 0 {
 		return &db.MeetingSummary{
 			Overview: "No speech detected in the recording.",
 		}, nil
 	}
-	if !c.Configured() {
+	key := c.resolveKey(apiKeyOverride)
+	if key == "" {
 		return &db.MeetingSummary{
-			Overview: "Transcript completed. Configure GROQ_API_KEY / LLM_API_KEY to enable AI summaries.",
+			Overview: "Transcript completed. Configure your Groq API Key in Settings to enable AI summaries.",
 		}, nil
 	}
 
@@ -77,7 +85,7 @@ Only include facts explicitly grounded in the transcript.`, langHint)
 
 	userPrompt := fmt.Sprintf("Meeting Title: %s\n\nTranscript:\n%s", title, transcriptText)
 
-	raw, err := c.chatCompletion(ctx, []ChatMessage{
+	raw, err := c.chatCompletion(ctx, key, []ChatMessage{
 		{Role: "system", Content: sysPrompt},
 		{Role: "user", Content: userPrompt},
 	}, true)
@@ -148,9 +156,10 @@ func (c *Client) BuildAndStoreChunks(ctx context.Context, userID, meetingID uuid
 }
 
 // AskMeeting answers a user question grounded in a single meeting's transcript & summary.
-func (c *Client) AskMeeting(ctx context.Context, meeting *db.Meeting, segments []db.TranscriptSegment, history []db.ChatMessage, question string) (string, error) {
-	if !c.Configured() {
-		return "", errors.New("GROQ_API_KEY / LLM_API_KEY is not configured")
+func (c *Client) AskMeeting(ctx context.Context, apiKeyOverride string, meeting *db.Meeting, segments []db.TranscriptSegment, history []db.ChatMessage, question string) (string, error) {
+	key := c.resolveKey(apiKeyOverride)
+	if key == "" {
+		return "", errors.New("Groq API key is not configured (please add your Groq API Key in Settings)")
 	}
 
 	transcriptCtx := FormatTranscriptForLLM(segments, 40000)
@@ -196,13 +205,14 @@ Transcript:
 	}
 	msgs = append(msgs, ChatMessage{Role: "user", Content: question})
 
-	return c.chatCompletion(ctx, msgs, false)
+	return c.chatCompletion(ctx, key, msgs, false)
 }
 
 // AskGlobal searches across all user's meetings (pgvector if configured + Postgres FTS + recent overviews).
-func (c *Client) AskGlobal(ctx context.Context, userID uuid.UUID, history []db.ChatMessage, question string) (string, []db.SearchHit, error) {
-	if !c.Configured() {
-		return "", nil, errors.New("GROQ_API_KEY / LLM_API_KEY is not configured")
+func (c *Client) AskGlobal(ctx context.Context, apiKeyOverride string, userID uuid.UUID, history []db.ChatMessage, question string) (string, []db.SearchHit, error) {
+	key := c.resolveKey(apiKeyOverride)
+	if key == "" {
+		return "", nil, errors.New("Groq API key is not configured (please add your Groq API Key in Settings)")
 	}
 
 	var hits []db.SearchHit
@@ -269,11 +279,11 @@ If the records do not contain enough information, state that honestly. Reply in 
 	}
 	msgs = append(msgs, ChatMessage{Role: "user", Content: question})
 
-	answer, err := c.chatCompletion(ctx, msgs, false)
+	answer, err := c.chatCompletion(ctx, key, msgs, false)
 	return answer, hits, err
 }
 
-func (c *Client) chatCompletion(ctx context.Context, messages []ChatMessage, jsonMode bool) (string, error) {
+func (c *Client) chatCompletion(ctx context.Context, apiKey string, messages []ChatMessage, jsonMode bool) (string, error) {
 	payload := map[string]any{
 		"model":       c.cfg.LLMModel,
 		"messages":    messages,
@@ -291,7 +301,7 @@ func (c *Client) chatCompletion(ctx context.Context, messages []ChatMessage, jso
 	if err != nil {
 		return "", err
 	}
-	req.Header.Set("Authorization", "Bearer "+c.cfg.LLMAPIKey)
+	req.Header.Set("Authorization", "Bearer "+apiKey)
 	req.Header.Set("Content-Type", "application/json")
 
 	resp, err := c.httpClient.Do(req)
@@ -310,7 +320,7 @@ func (c *Client) chatCompletion(ctx context.Context, messages []ChatMessage, jso
 		delete(payload, "response_format")
 		retryBody, _ := json.Marshal(payload)
 		req2, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.cfg.LLMBaseURL+"/chat/completions", bytes.NewReader(retryBody))
-		req2.Header.Set("Authorization", "Bearer "+c.cfg.LLMAPIKey)
+		req2.Header.Set("Authorization", "Bearer "+apiKey)
 		req2.Header.Set("Content-Type", "application/json")
 		resp2, err2 := c.httpClient.Do(req2)
 		if err2 != nil {

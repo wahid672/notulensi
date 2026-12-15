@@ -7,9 +7,10 @@ const statusMsg = document.getElementById("statusMsg");
 const userLabel = document.getElementById("userLabel");
 const openDash = document.getElementById("openDash");
 const timerDisplay = document.getElementById("timerDisplay");
+const captchaQuestionEl = document.getElementById("captchaQuestion");
 
 let defaultServerUrl = "https://notulensi.wahidalimudin.web.id";
-let pollTimer = null;
+let captchaToken = "";
 
 function showMsg(text, ok = false) {
   if (!text) {
@@ -36,20 +37,37 @@ async function loadDefaultConfig() {
   }
 }
 
+async function loadCaptcha(serverUrl) {
+  try {
+    const res = await fetch(`${serverUrl}/api/auth/captcha`);
+    const data = await res.json();
+    if (data.question && data.token) {
+      captchaToken = data.token;
+      captchaQuestionEl.textContent = data.question;
+    }
+  } catch {
+    captchaQuestionEl.textContent = "Offline";
+  }
+}
+
 async function refreshUI() {
   const stored = await chrome.storage.local.get(["token", "email", "serverUrl"]);
   const serverUrl = (stored.serverUrl || defaultServerUrl).replace(/\/+$/, "");
   openDash.href = serverUrl;
-  document.getElementById("serverUrl").value = serverUrl;
+  const serverUrlInput = document.getElementById("serverUrl");
+  if (!serverUrlInput.value) serverUrlInput.value = serverUrl;
 
   if (!stored.token) {
-    userLabel.textContent = "Not signed in";
+    userLabel.textContent = "Belum masuk";
     loginView.classList.remove("hidden");
     recorderView.classList.add("hidden");
+    if (!captchaToken) {
+      void loadCaptcha(serverUrl);
+    }
     return;
   }
 
-  userLabel.textContent = stored.email || "Signed in";
+  userLabel.textContent = stored.email || "Masuk";
   loginView.classList.add("hidden");
   recorderView.classList.remove("hidden");
 
@@ -78,7 +96,7 @@ async function refreshUI() {
     if (state.lastError) {
       showMsg(state.lastError, false);
     } else if (state.lastResult) {
-      showMsg(`Uploaded "${state.lastResult.title}"! Transcribing on server.`, true);
+      showMsg(`Berhasil unggah "${state.lastResult.title}"! Sedang diproses.`, true);
     }
   }
 }
@@ -89,24 +107,33 @@ document.getElementById("loginForm").addEventListener("submit", async (e) => {
   const serverUrl = document.getElementById("serverUrl").value.trim().replace(/\/+$/, "");
   const email = document.getElementById("email").value.trim();
   const password = document.getElementById("password").value;
+  const captchaAnswer = document.getElementById("captchaAnswer").value.trim();
 
   try {
     const res = await fetch(`${serverUrl}/api/auth/login`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify({
+        email,
+        password,
+        captcha_token: captchaToken,
+        captcha_answer: captchaAnswer,
+      }),
     });
     const data = await res.json();
-    if (!res.ok) throw new Error(data.error || `Login failed (${res.status})`);
+    if (!res.ok) throw new Error(data.error || `Login gagal (${res.status})`);
 
     await chrome.storage.local.set({
       token: data.token,
       email: data.user?.email || email,
       serverUrl,
     });
+    captchaToken = "";
     await refreshUI();
   } catch (err) {
-    showMsg(err.message || "Login failed", false);
+    showMsg(err.message || "Login gagal", false);
+    document.getElementById("captchaAnswer").value = "";
+    await loadCaptcha(serverUrl);
   }
 });
 
@@ -116,7 +143,7 @@ document.getElementById("startBtn").addEventListener("click", async () => {
   const serverUrl = (stored.serverUrl || defaultServerUrl).replace(/\/+$/, "");
   const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
   if (!tab || !tab.id) {
-    showMsg("No active tab found", false);
+    showMsg("Tab aktif tidak ditemukan", false);
     return;
   }
 
@@ -126,7 +153,7 @@ document.getElementById("startBtn").addEventListener("click", async () => {
       const mic = await navigator.mediaDevices.getUserMedia({ audio: true });
       mic.getTracks().forEach((t) => t.stop());
     } catch {
-      // Proceed even if mic permission denied
+      // Lanjut rekam tab jika mic ditolak
     }
   }
 
@@ -142,10 +169,10 @@ document.getElementById("startBtn").addEventListener("click", async () => {
       title: document.getElementById("meetingTitle").value.trim(),
       language: document.getElementById("language").value,
     });
-    if (!resp.ok) throw new Error(resp.error || "Failed to start recording");
+    if (!resp.ok) throw new Error(resp.error || "Gagal memulai rekaman");
     await refreshUI();
   } catch (err) {
-    showMsg(err.message || "Could not capture tab audio", false);
+    showMsg(err.message || "Tidak dapat merekam audio tab", false);
   }
 });
 
@@ -156,6 +183,7 @@ document.getElementById("stopBtn").addEventListener("click", async () => {
 
 document.getElementById("logoutBtn").addEventListener("click", async () => {
   await chrome.storage.local.remove(["token", "email"]);
+  captchaToken = "";
   showMsg("");
   await refreshUI();
 });
@@ -163,5 +191,5 @@ document.getElementById("logoutBtn").addEventListener("click", async () => {
 (async () => {
   await loadDefaultConfig();
   await refreshUI();
-  pollTimer = setInterval(() => void refreshUI(), 800);
+  setInterval(() => void refreshUI(), 800);
 })();

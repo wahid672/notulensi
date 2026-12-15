@@ -1,5 +1,5 @@
 import { useEffect, useState, type FormEvent } from "react";
-import { Send, Sparkles } from "lucide-react";
+import { MessageSquareText, Send } from "lucide-react";
 import { api } from "../api";
 import type { ChatMessage, SearchHit } from "../types";
 import { formatTime } from "./MeetingDetail";
@@ -38,7 +38,7 @@ export function GlobalChat({ onOpenMeeting }: Props) {
         {
           id: Date.now() + 1,
           role: "assistant",
-          content: `Error: ${err instanceof Error ? err.message : "Failed"}`,
+          content: `Error: ${err instanceof Error ? err.message : "Gagal memproses"}`,
           created_at: new Date().toISOString(),
         },
       ]);
@@ -48,21 +48,21 @@ export function GlobalChat({ onOpenMeeting }: Props) {
   }
 
   return (
-    <div className="max-w-4xl mx-auto p-6 space-y-5">
+    <div className="max-w-4xl mx-auto p-4 sm:p-6 space-y-5">
       <div>
-        <h1 className="text-2xl font-bold text-white flex items-center gap-2">
-          <Sparkles className="w-6 h-6 text-emerald-400" /> Ask AI (Second Brain)
+        <h1 className="text-xl sm:text-2xl font-bold text-zinc-950 flex items-center gap-2">
+          <MessageSquareText className="w-5 h-5 text-teal-700" /> Tanya AI (Semua Rapat)
         </h1>
-        <p className="text-sm text-slate-400 mt-1">
-          Query decisions, tasks, and discussions across all your recorded meetings.
+        <p className="text-sm text-zinc-500 mt-1">
+          Cari keputusan, tugas, atau detail pembahasan di seluruh riwayat rapat Anda.
         </p>
       </div>
 
-      <div className="rounded-2xl border border-slate-800 bg-slate-900/70 flex flex-col h-[540px]">
-        <div className="flex-1 overflow-y-auto p-5 space-y-4">
+      <div className="rounded-2xl border border-zinc-200 bg-white flex flex-col h-[480px] sm:h-[540px] shadow-2xs overflow-hidden">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-5 space-y-4 bg-[#FAF9F6]/50">
           {messages.length === 0 && (
-            <div className="text-center text-sm text-slate-400 py-16">
-              Try asking: <em>"Apa yang kita putuskan tentang deadline peluncuran?"</em>
+            <div className="text-center text-sm text-zinc-500 py-14 px-4">
+              Coba tanyakan: <em>"Apa yang kita putuskan tentang jadwal rilis?"</em>
             </div>
           )}
           {messages.map((m) => (
@@ -71,54 +71,59 @@ export function GlobalChat({ onOpenMeeting }: Props) {
               className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
             >
               <div
-                className={`max-w-[82%] rounded-xl px-4 py-3 text-sm whitespace-pre-wrap ${
+                className={`max-w-[85%] rounded-2xl px-4 py-3 text-sm whitespace-pre-wrap leading-relaxed ${
                   m.role === "user"
-                    ? "bg-emerald-500 text-slate-950 font-medium"
-                    : "bg-slate-800 text-slate-100"
+                    ? "bg-teal-700 text-white font-medium"
+                    : "bg-white border border-zinc-200 text-zinc-800"
                 }`}
               >
                 {m.content}
               </div>
             </div>
           ))}
-          {loading && <div className="text-xs text-slate-400 italic">Searching meetings...</div>}
+          {loading && (
+            <div className="text-xs text-zinc-500 italic">Mencari di arsip rapat...</div>
+          )}
         </div>
 
-        <form onSubmit={handleSubmit} className="p-3 border-t border-slate-800 flex gap-2">
+        <form onSubmit={handleSubmit} className="p-3 border-t border-zinc-200 bg-white flex gap-2">
           <input
             type="text"
             value={question}
             onChange={(e) => setQuestion(e.target.value)}
-            placeholder="Ask across all your meetings..."
-            className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+            placeholder="Tanya lintas semua rapat..."
+            className="flex-1 min-w-0 rounded-xl border border-zinc-300 bg-[#FAF9F6] px-3.5 py-2.5 text-sm text-zinc-900 placeholder-zinc-400 focus:border-teal-600 focus:bg-white focus:outline-none"
           />
           <button
             type="submit"
             disabled={loading || !question.trim()}
-            className="rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-4 py-2.5 text-sm font-semibold text-slate-950 inline-flex items-center gap-1.5 cursor-pointer"
+            className="rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 px-4 py-2.5 text-sm font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
           >
-            <Send className="w-4 h-4" /> Ask
+            <Send className="w-4 h-4" />
+            <span className="hidden sm:inline">Kirim</span>
           </button>
         </form>
       </div>
 
       {sources.length > 0 && (
         <div className="space-y-2">
-          <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
-            Referenced Meeting Excerpts
+          <h3 className="text-xs font-bold uppercase tracking-wider text-zinc-500">
+            Rujukan Cuplikan Rapat
           </h3>
-          <div className="grid md:grid-cols-2 gap-3">
+          <div className="grid sm:grid-cols-2 gap-3">
             {sources.slice(0, 4).map((s, i) => (
               <button
                 key={i}
                 onClick={() => onOpenMeeting(s.meeting_id)}
-                className="text-left rounded-xl border border-slate-800 bg-slate-900/60 hover:border-emerald-500/40 p-3 transition cursor-pointer"
+                className="text-left rounded-xl border border-zinc-200 bg-white hover:border-teal-600 p-3.5 transition cursor-pointer shadow-2xs"
               >
-                <div className="text-xs font-semibold text-emerald-400 flex justify-between">
-                  <span>{s.meeting_title}</span>
-                  <span className="font-mono text-slate-500">{formatTime(s.start_sec)}</span>
+                <div className="text-xs font-bold text-teal-700 flex justify-between gap-2">
+                  <span className="truncate">{s.meeting_title}</span>
+                  <span className="font-mono text-zinc-400 shrink-0">
+                    {formatTime(s.start_sec)}
+                  </span>
                 </div>
-                <p className="text-xs text-slate-300 mt-1 line-clamp-3">{s.content}</p>
+                <p className="text-xs text-zinc-600 mt-1 line-clamp-3">{s.content}</p>
               </button>
             ))}
           </div>

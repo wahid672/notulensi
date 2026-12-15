@@ -9,7 +9,6 @@ import {
   RefreshCw,
   Search,
   Send,
-  Square,
   Trash2,
 } from "lucide-react";
 import { api } from "../api";
@@ -49,7 +48,7 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
       setMeeting(res.meeting);
       setSegments(res.segments);
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Failed to load meeting");
+      setError(err instanceof Error ? err.message : "Gagal memuat rapat");
     }
   }
 
@@ -66,14 +65,8 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
     void loadChat();
   }, [meetingId]);
 
-  // Poll live status while active
   useEffect(() => {
-    if (
-      !meeting ||
-      !["joining", "waiting_room", "in_call", "processing"].includes(meeting.status)
-    ) {
-      return;
-    }
+    if (!meeting || meeting.status !== "processing") return;
     const id = setInterval(() => void load(), 3500);
     return () => clearInterval(id);
   }, [meeting?.status, meetingId]);
@@ -84,25 +77,20 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
     void audioRef.current.play();
   }
 
-  async function handleStopBot() {
-    await api.stopBot(meetingId);
-    void load();
-  }
-
   async function handleReprocess() {
     await api.reprocessMeeting(meetingId);
     void load();
   }
 
   async function handleDelete() {
-    if (!confirm("Delete this meeting and its recording permanently?")) return;
+    if (!confirm("Hapus rapat ini beserta rekamannya secara permanen?")) return;
     await api.deleteMeeting(meetingId);
     onDeleted();
   }
 
   async function handleRename() {
     if (!meeting) return;
-    const next = prompt("Meeting title:", meeting.title);
+    const next = prompt("Judul rapat:", meeting.title);
     if (!next || next.trim() === meeting.title) return;
     const updated = await api.renameMeeting(meetingId, next.trim());
     setMeeting(updated);
@@ -113,19 +101,19 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
     const s = meeting.summary;
     const lines: string[] = [`# ${meeting.title}`, ""];
     if (s) {
-      lines.push("## Overview", s.overview, "");
+      lines.push("## Ringkasan", s.overview, "");
       if (s.key_points?.length) {
-        lines.push("## Key Points", ...s.key_points.map((p) => `- ${p}`), "");
+        lines.push("## Poin Penting", ...s.key_points.map((p) => `- ${p}`), "");
       }
       if (s.decisions?.length) {
-        lines.push("## Decisions", ...s.decisions.map((d) => `- ${d}`), "");
+        lines.push("## Keputusan", ...s.decisions.map((d) => `- ${d}`), "");
       }
       if (s.action_items?.length) {
         lines.push(
           "## Action Items",
           ...s.action_items.map(
             (a) =>
-              `- [ ] **${a.owner || "Unassigned"}**: ${a.task}${a.deadline ? ` *(due: ${a.deadline})*` : ""}`
+              `- [ ] **${a.owner || "Unassigned"}**: ${a.task}${a.deadline ? ` *(tenggat: ${a.deadline})*` : ""}`
           ),
           ""
         );
@@ -133,7 +121,7 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
     }
     if (segments.length) {
       lines.push(
-        "## Transcript",
+        "## Transkrip",
         ...segments.map(
           (seg) => `**[${formatTime(seg.start_sec)}] ${seg.speaker_name}:** ${seg.text}`
         )
@@ -163,7 +151,7 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
         {
           id: Date.now() + 1,
           role: "assistant",
-          content: `Error: ${err instanceof Error ? err.message : "Failed to ask AI"}`,
+          content: `Error: ${err instanceof Error ? err.message : "Gagal memproses pertanyaan"}`,
           created_at: new Date().toISOString(),
         },
       ]);
@@ -174,11 +162,14 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
 
   if (error) {
     return (
-      <div className="p-6">
-        <button onClick={onBack} className="inline-flex items-center gap-2 text-sm text-slate-400 hover:text-white mb-4">
-          <ArrowLeft className="w-4 h-4" /> Back to meetings
+      <div className="p-4 sm:p-6 max-w-4xl mx-auto">
+        <button
+          onClick={onBack}
+          className="inline-flex items-center gap-2 text-xs font-semibold text-zinc-600 hover:text-zinc-950 mb-4 cursor-pointer"
+        >
+          <ArrowLeft className="w-4 h-4" /> Kembali ke daftar rapat
         </button>
-        <div className="rounded-xl border border-rose-500/30 bg-rose-500/10 p-4 text-rose-300 text-sm">
+        <div className="rounded-xl border border-rose-200 bg-rose-50 p-4 text-rose-700 text-sm">
           {error}
         </div>
       </div>
@@ -186,10 +177,9 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
   }
 
   if (!meeting) {
-    return <div className="p-8 text-sm text-slate-400">Loading meeting...</div>;
+    return <div className="p-8 text-sm text-zinc-500">Memuat detail rapat...</div>;
   }
 
-  const isLive = ["joining", "waiting_room", "in_call"].includes(meeting.status);
   const filteredSegments = transcriptQuery.trim()
     ? segments.filter(
         (s) =>
@@ -199,66 +189,59 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
     : segments;
 
   return (
-    <div className="max-w-5xl mx-auto p-6 space-y-6">
+    <div className="max-w-5xl mx-auto p-4 sm:p-6 space-y-5">
       {/* Header */}
-      <div className="flex flex-wrap items-start justify-between gap-4">
-        <div>
+      <div className="flex flex-col sm:flex-row sm:items-start justify-between gap-4">
+        <div className="min-w-0">
           <button
             onClick={onBack}
-            className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-400 hover:text-white mb-2 cursor-pointer"
+            className="inline-flex items-center gap-1.5 text-xs font-semibold text-zinc-500 hover:text-zinc-900 mb-2 cursor-pointer"
           >
-            <ArrowLeft className="w-3.5 h-3.5" /> All Meetings
+            <ArrowLeft className="w-3.5 h-3.5" /> Semua Rapat
           </button>
-          <div className="flex items-center gap-3 flex-wrap">
+          <div className="flex items-center gap-2.5 flex-wrap">
             <h1
               onClick={handleRename}
-              title="Click to rename"
-              className="text-2xl font-bold text-white cursor-pointer hover:text-emerald-300 transition"
+              title="Klik untuk ubah judul"
+              className="text-xl sm:text-2xl font-bold text-zinc-950 cursor-pointer hover:text-teal-700 transition break-words"
             >
               {meeting.title}
             </h1>
             <StatusBadge status={meeting.status} />
           </div>
-          <p className="text-xs text-slate-400 mt-1">
-            {new Date(meeting.created_at).toLocaleString()}
+          <p className="text-xs text-zinc-500 mt-1">
+            {new Date(meeting.created_at).toLocaleString("id-ID")}
             {meeting.duration_sec > 0 ? ` • ${formatTime(meeting.duration_sec)}` : ""}
             {meeting.language ? ` • ${meeting.language.toUpperCase()}` : ""}
+            {` • ${meeting.source === "extension" ? "Chrome Extension" : "Upload Audio"}`}
           </p>
           {meeting.error_message && (
-            <p className="mt-2 text-xs text-rose-300 bg-rose-500/10 border border-rose-500/25 rounded-lg px-3 py-1.5 inline-block">
+            <p className="mt-2.5 text-xs text-rose-700 bg-rose-50 border border-rose-200 rounded-xl px-3 py-2 inline-block">
               {meeting.error_message}
             </p>
           )}
         </div>
 
-        <div className="flex items-center gap-2">
-          {isLive && (
-            <button
-              onClick={handleStopBot}
-              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/20 border border-rose-500/40 px-3 py-2 text-xs font-semibold text-rose-300 hover:bg-rose-500/30 cursor-pointer"
-            >
-              <Square className="w-3.5 h-3.5" /> Stop Bot
-            </button>
-          )}
-          {meeting.has_audio && !isLive && meeting.status !== "processing" && (
+        <div className="flex flex-wrap items-center gap-2 shrink-0">
+          {meeting.has_audio && meeting.status !== "processing" && (
             <button
               onClick={handleReprocess}
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+              className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
             >
-              <RefreshCw className="w-3.5 h-3.5" /> Reprocess
+              <RefreshCw className="w-3.5 h-3.5" /> Proses Ulang
             </button>
           )}
           <button
             onClick={copyMarkdown}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 px-3 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 cursor-pointer"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3 py-2 text-xs font-semibold text-zinc-700 hover:bg-zinc-50 cursor-pointer"
           >
             <ClipboardCopy className="w-3.5 h-3.5" />
-            {copied ? "Copied!" : "Copy Notes"}
+            {copied ? "Tersalin!" : "Salin Notes"}
           </button>
           <button
             onClick={handleDelete}
-            className="inline-flex items-center gap-1.5 rounded-lg border border-slate-800 bg-slate-900 px-2.5 py-2 text-xs text-slate-400 hover:text-rose-400 hover:border-rose-500/40 cursor-pointer"
-            title="Delete meeting"
+            className="inline-flex items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-2.5 py-2 text-xs text-zinc-500 hover:text-rose-700 hover:border-rose-200 hover:bg-rose-50 cursor-pointer"
+            title="Hapus rapat"
           >
             <Trash2 className="w-3.5 h-3.5" />
           </button>
@@ -267,7 +250,7 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
 
       {/* Audio Player */}
       {meeting.has_audio && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/70 p-4">
+        <div className="rounded-2xl border border-zinc-200 bg-white p-3.5 shadow-2xs">
           <audio
             ref={audioRef}
             controls
@@ -279,36 +262,36 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
       )}
 
       {/* Tabs */}
-      <div className="flex border-b border-slate-800 gap-6">
+      <div className="flex border-b border-zinc-200 gap-4 sm:gap-6 overflow-x-auto">
         <button
           onClick={() => setTab("summary")}
-          className={`pb-3 text-sm font-medium inline-flex items-center gap-2 border-b-2 transition cursor-pointer ${
+          className={`pb-3 text-sm font-semibold inline-flex items-center gap-2 border-b-2 whitespace-nowrap transition cursor-pointer ${
             tab === "summary"
-              ? "border-emerald-400 text-emerald-400"
-              : "border-transparent text-slate-400 hover:text-slate-200"
+              ? "border-teal-700 text-teal-700"
+              : "border-transparent text-zinc-500 hover:text-zinc-800"
           }`}
         >
-          <ListChecks className="w-4 h-4" /> Summary & Actions
+          <ListChecks className="w-4 h-4" /> Ringkasan & Aksi
         </button>
         <button
           onClick={() => setTab("transcript")}
-          className={`pb-3 text-sm font-medium inline-flex items-center gap-2 border-b-2 transition cursor-pointer ${
+          className={`pb-3 text-sm font-semibold inline-flex items-center gap-2 border-b-2 whitespace-nowrap transition cursor-pointer ${
             tab === "transcript"
-              ? "border-emerald-400 text-emerald-400"
-              : "border-transparent text-slate-400 hover:text-slate-200"
+              ? "border-teal-700 text-teal-700"
+              : "border-transparent text-zinc-500 hover:text-zinc-800"
           }`}
         >
-          <FileText className="w-4 h-4" /> Transcript ({segments.length})
+          <FileText className="w-4 h-4" /> Transkrip ({segments.length})
         </button>
         <button
           onClick={() => setTab("chat")}
-          className={`pb-3 text-sm font-medium inline-flex items-center gap-2 border-b-2 transition cursor-pointer ${
+          className={`pb-3 text-sm font-semibold inline-flex items-center gap-2 border-b-2 whitespace-nowrap transition cursor-pointer ${
             tab === "chat"
-              ? "border-emerald-400 text-emerald-400"
-              : "border-transparent text-slate-400 hover:text-slate-200"
+              ? "border-teal-700 text-teal-700"
+              : "border-transparent text-zinc-500 hover:text-zinc-800"
           }`}
         >
-          <MessageSquare className="w-4 h-4" /> Ask AI
+          <MessageSquare className="w-4 h-4" /> Tanya AI
         </button>
       </div>
 
@@ -316,18 +299,18 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
       {tab === "summary" && (
         <div className="space-y-5">
           {!meeting.summary ? (
-            <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-6 text-sm text-slate-400">
+            <div className="rounded-2xl border border-zinc-200 bg-white p-6 text-sm text-zinc-500">
               {meeting.status === "completed"
-                ? "No summary generated."
-                : "Summary will appear automatically once recording and transcription complete."}
+                ? "Ringkasan tidak tersedia."
+                : "Ringkasan akan tampil otomatis setelah proses transkrip selesai."}
             </div>
           ) : (
             <>
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                <h2 className="text-sm font-semibold text-emerald-400 uppercase tracking-wider mb-2">
-                  Overview
+              <div className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xs">
+                <h2 className="text-xs font-bold text-teal-700 uppercase tracking-wider mb-2">
+                  Ringkasan Eksekutif
                 </h2>
-                <p className="text-sm leading-relaxed text-slate-200">
+                <p className="text-sm leading-relaxed text-zinc-800">
                   {meeting.summary.overview}
                 </p>
                 {meeting.summary.topics?.length > 0 && (
@@ -335,7 +318,7 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
                     {meeting.summary.topics.map((t, i) => (
                       <span
                         key={i}
-                        className="rounded-full bg-slate-800 border border-slate-700 px-2.5 py-0.5 text-xs text-slate-300"
+                        className="rounded-full bg-[#FAF9F6] border border-zinc-200 px-2.5 py-0.5 text-xs font-medium text-zinc-600"
                       >
                         #{t}
                       </span>
@@ -345,55 +328,58 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
               </div>
 
               <div className="grid md:grid-cols-2 gap-5">
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <h2 className="text-sm font-semibold text-slate-200 mb-3">
-                    Key Discussion Points
+                <div className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xs">
+                  <h2 className="text-sm font-bold text-zinc-900 mb-3">
+                    Poin Pembahasan Utama
                   </h2>
                   {meeting.summary.key_points?.length ? (
-                    <ul className="space-y-2 text-sm text-slate-300 list-disc pl-4">
+                    <ul className="space-y-2 text-sm text-zinc-700 list-disc pl-4">
                       {meeting.summary.key_points.map((pt, i) => (
                         <li key={i}>{pt}</li>
                       ))}
                     </ul>
                   ) : (
-                    <p className="text-xs text-slate-500">None extracted.</p>
+                    <p className="text-xs text-zinc-400">Tidak ada poin terekstrak.</p>
                   )}
                 </div>
 
-                <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                  <h2 className="text-sm font-semibold text-slate-200 mb-3">
-                    Decisions Made
+                <div className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xs">
+                  <h2 className="text-sm font-bold text-zinc-900 mb-3">
+                    Keputusan Rapat
                   </h2>
                   {meeting.summary.decisions?.length ? (
-                    <ul className="space-y-2 text-sm text-slate-300">
+                    <ul className="space-y-2.5 text-sm text-zinc-700">
                       {meeting.summary.decisions.map((d, i) => (
                         <li key={i} className="flex items-start gap-2">
-                          <CheckCircle2 className="w-4 h-4 text-emerald-400 shrink-0 mt-0.5" />
+                          <CheckCircle2 className="w-4 h-4 text-teal-700 shrink-0 mt-0.5" />
                           <span>{d}</span>
                         </li>
                       ))}
                     </ul>
                   ) : (
-                    <p className="text-xs text-slate-500">No explicit decisions recorded.</p>
+                    <p className="text-xs text-zinc-400">Belum ada keputusan eksplisit.</p>
                   )}
                 </div>
               </div>
 
-              <div className="rounded-xl border border-slate-800 bg-slate-900/60 p-5">
-                <h2 className="text-sm font-semibold text-slate-200 mb-3">
+              <div className="rounded-2xl border border-zinc-200 bg-white p-5 shadow-2xs">
+                <h2 className="text-sm font-bold text-zinc-900 mb-3">
                   Action Items
                 </h2>
                 {meeting.summary.action_items?.length ? (
-                  <div className="divide-y divide-slate-800">
+                  <div className="divide-y divide-zinc-100">
                     {meeting.summary.action_items.map((item, i) => (
-                      <div key={i} className="py-2.5 flex items-start justify-between gap-4">
-                        <div className="text-sm text-slate-200">{item.task}</div>
-                        <div className="shrink-0 text-right">
-                          <span className="inline-block rounded-md bg-emerald-500/15 border border-emerald-500/30 px-2 py-0.5 text-xs font-medium text-emerald-300">
+                      <div
+                        key={i}
+                        className="py-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2"
+                      >
+                        <div className="text-sm text-zinc-800">{item.task}</div>
+                        <div className="shrink-0 flex items-center gap-2">
+                          <span className="inline-block rounded-md bg-teal-50 border border-teal-200 px-2.5 py-0.5 text-xs font-semibold text-teal-800">
                             {item.owner || "Unassigned"}
                           </span>
                           {item.deadline && (
-                            <span className="ml-2 text-xs text-slate-400">
+                            <span className="text-xs text-amber-700 bg-amber-50 border border-amber-200 px-2 py-0.5 rounded-md font-medium">
                               {item.deadline}
                             </span>
                           )}
@@ -402,7 +388,7 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
                     ))}
                   </div>
                 ) : (
-                  <p className="text-xs text-slate-500">No action items detected.</p>
+                  <p className="text-xs text-zinc-400">Tidak ada action items terdeteksi.</p>
                 )}
               </div>
             </>
@@ -413,20 +399,20 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
       {tab === "transcript" && (
         <div className="space-y-4">
           <div className="relative">
-            <Search className="w-4 h-4 text-slate-500 absolute left-3.5 top-3" />
+            <Search className="w-4 h-4 text-zinc-400 absolute left-3.5 top-3" />
             <input
               type="text"
               value={transcriptQuery}
               onChange={(e) => setTranscriptQuery(e.target.value)}
-              placeholder="Filter transcript by keyword or speaker..."
-              className="w-full rounded-xl border border-slate-800 bg-slate-900 pl-10 pr-4 py-2.5 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+              placeholder="Cari kata kunci atau nama pembicara..."
+              className="w-full rounded-xl border border-zinc-200 bg-white pl-10 pr-4 py-2.5 text-sm text-zinc-900 placeholder-zinc-400 focus:border-teal-600 focus:outline-none"
             />
           </div>
 
-          <div className="rounded-xl border border-slate-800 bg-slate-900/60 divide-y divide-slate-800/80">
+          <div className="rounded-2xl border border-zinc-200 bg-white divide-y divide-zinc-100 shadow-2xs overflow-hidden">
             {filteredSegments.length === 0 ? (
-              <div className="p-6 text-sm text-slate-500">
-                No transcript segments available yet.
+              <div className="p-6 text-sm text-zinc-500">
+                Belum ada segmen transkrip.
               </div>
             ) : (
               filteredSegments.map((seg) => {
@@ -439,18 +425,18 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
                     key={seg.id}
                     onClick={() => meeting.has_audio && seekTo(seg.start_sec)}
                     className={`p-4 transition ${
-                      meeting.has_audio ? "cursor-pointer hover:bg-slate-800/50" : ""
-                    } ${isActive ? "bg-emerald-500/10 border-l-2 border-l-emerald-400" : ""}`}
+                      meeting.has_audio ? "cursor-pointer hover:bg-zinc-50" : ""
+                    } ${isActive ? "bg-teal-50/70 border-l-4 border-l-teal-700" : ""}`}
                   >
                     <div className="flex items-center gap-2 mb-1">
-                      <span className="text-xs font-semibold text-emerald-400">
+                      <span className="text-xs font-bold text-teal-700">
                         {seg.speaker_name}
                       </span>
-                      <span className="text-[11px] font-mono text-slate-500">
+                      <span className="text-[11px] font-mono text-zinc-400">
                         {formatTime(seg.start_sec)}
                       </span>
                     </div>
-                    <p className="text-sm text-slate-200 leading-relaxed">{seg.text}</p>
+                    <p className="text-sm text-zinc-800 leading-relaxed">{seg.text}</p>
                   </div>
                 );
               })
@@ -460,12 +446,13 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
       )}
 
       {tab === "chat" && (
-        <div className="rounded-xl border border-slate-800 bg-slate-900/60 flex flex-col h-[500px]">
-          <div className="flex-1 overflow-y-auto p-4 space-y-3">
+        <div className="rounded-2xl border border-zinc-200 bg-white flex flex-col h-[460px] sm:h-[520px] shadow-2xs overflow-hidden">
+          <div className="flex-1 overflow-y-auto p-4 space-y-3 bg-[#FAF9F6]/50">
             {chatMsgs.length === 0 && (
-              <div className="text-sm text-slate-400 text-center py-12">
-                Ask anything about this meeting — e.g. <em>"Apa keputusan utama?"</em> or{" "}
-                <em>"List action items for Andi"</em>.
+              <div className="text-sm text-zinc-500 text-center py-12 px-4">
+                Tanyakan apa saja tentang rapat ini — misal{" "}
+                <em>"Apa keputusan utama?"</em> atau{" "}
+                <em>"Daftar tugas untuk Budi"</em>.
               </div>
             )}
             {chatMsgs.map((m) => (
@@ -474,10 +461,10 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
                 className={`flex ${m.role === "user" ? "justify-end" : "justify-start"}`}
               >
                 <div
-                  className={`max-w-[80%] rounded-xl px-4 py-2.5 text-sm whitespace-pre-wrap ${
+                  className={`max-w-[85%] rounded-2xl px-4 py-2.5 text-sm whitespace-pre-wrap leading-relaxed ${
                     m.role === "user"
-                      ? "bg-emerald-500 text-slate-950 font-medium"
-                      : "bg-slate-800 text-slate-100"
+                      ? "bg-teal-700 text-white font-medium"
+                      : "bg-white border border-zinc-200 text-zinc-800"
                   }`}
                 >
                   {m.content}
@@ -485,24 +472,25 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
               </div>
             ))}
             {asking && (
-              <div className="text-xs text-slate-400 italic">Thinking...</div>
+              <div className="text-xs text-zinc-500 italic">Sedang menganalisis transkrip...</div>
             )}
           </div>
 
-          <form onSubmit={handleAsk} className="p-3 border-t border-slate-800 flex gap-2">
+          <form onSubmit={handleAsk} className="p-3 border-t border-zinc-200 bg-white flex gap-2">
             <input
               type="text"
               value={question}
               onChange={(e) => setQuestion(e.target.value)}
-              placeholder="Ask AI about this meeting..."
-              className="flex-1 rounded-lg border border-slate-700 bg-slate-950 px-3.5 py-2 text-sm text-white placeholder-slate-500 focus:border-emerald-500 focus:outline-none"
+              placeholder="Tanya AI tentang rapat ini..."
+              className="flex-1 min-w-0 rounded-xl border border-zinc-300 bg-[#FAF9F6] px-3.5 py-2 text-sm text-zinc-900 placeholder-zinc-400 focus:border-teal-600 focus:bg-white focus:outline-none"
             />
             <button
               type="submit"
               disabled={asking || !question.trim()}
-              className="rounded-lg bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-slate-950 inline-flex items-center gap-1.5 cursor-pointer"
+              className="rounded-xl bg-teal-700 hover:bg-teal-800 disabled:opacity-50 px-4 py-2 text-sm font-semibold text-white inline-flex items-center gap-1.5 cursor-pointer shrink-0"
             >
-              <Send className="w-4 h-4" /> Ask
+              <Send className="w-4 h-4" />
+              <span className="hidden sm:inline">Kirim</span>
             </button>
           </form>
         </div>
@@ -513,25 +501,17 @@ export function MeetingDetail({ meetingId, onBack, onDeleted }: Props) {
 
 export function StatusBadge({ status }: { status: Meeting["status"] }) {
   const styles: Record<Meeting["status"], string> = {
-    scheduled: "bg-sky-500/15 text-sky-300 border-sky-500/30",
-    joining: "bg-amber-500/15 text-amber-300 border-amber-500/30 animate-pulse",
-    waiting_room: "bg-amber-500/15 text-amber-300 border-amber-500/30 animate-pulse",
-    in_call: "bg-emerald-500/20 text-emerald-300 border-emerald-500/40 animate-pulse",
-    processing: "bg-violet-500/15 text-violet-300 border-violet-500/30 animate-pulse",
-    completed: "bg-emerald-500/15 text-emerald-300 border-emerald-500/30",
-    failed: "bg-rose-500/15 text-rose-300 border-rose-500/30",
+    processing: "bg-amber-50 text-amber-800 border-amber-200 animate-pulse",
+    completed: "bg-teal-50 text-teal-800 border-teal-200",
+    failed: "bg-rose-50 text-rose-700 border-rose-200",
   };
   const labels: Record<Meeting["status"], string> = {
-    scheduled: "Scheduled",
-    joining: "Joining Meet...",
-    waiting_room: "In Lobby",
-    in_call: "Recording Live",
-    processing: "Transcribing & Summarizing",
-    completed: "Ready",
-    failed: "Failed",
+    processing: "Memproses Audio...",
+    completed: "Selesai",
+    failed: "Gagal",
   };
   return (
-    <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-medium ${styles[status]}`}>
+    <span className={`rounded-full border px-2.5 py-0.5 text-[11px] font-semibold ${styles[status]}`}>
       {labels[status]}
     </span>
   );

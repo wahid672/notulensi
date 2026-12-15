@@ -1,6 +1,6 @@
 import type {
-  BotLoginState,
   Capabilities,
+  CaptchaChallenge,
   ChatMessage,
   Meeting,
   SearchHit,
@@ -54,69 +54,44 @@ async function request<T>(path: string, init: RequestInit = {}): Promise<T> {
 
 export const api = {
   capabilities: () => request<Capabilities>("/api/system/capabilities"),
-  login: (email: string, password: string) =>
+  getCaptcha: () => request<CaptchaChallenge>("/api/auth/captcha"),
+  login: (payload: {
+    email: string;
+    password: string;
+    captcha_token: string;
+    captcha_answer: string;
+  }) =>
     request<{ token: string; user: User }>("/api/auth/login", {
       method: "POST",
-      body: JSON.stringify({ email, password }),
+      body: JSON.stringify(payload),
     }),
-  register: (email: string, name: string, password: string) =>
+  register: (payload: {
+    email: string;
+    name: string;
+    password: string;
+    captcha_token: string;
+    captcha_answer: string;
+  }) =>
     request<{ token: string; user: User }>("/api/auth/register", {
       method: "POST",
-      body: JSON.stringify({ email, name, password }),
+      body: JSON.stringify(payload),
     }),
   me: () => request<User>("/api/me"),
-  updateSettings: (payload: {
-    name: string;
-    bot_name: string;
-    preferred_language: string;
-    auto_join_enabled: boolean;
-  }) =>
+  updateSettings: (payload: { name: string; preferred_language: string }) =>
     request<User>("/api/me/settings", {
       method: "PUT",
       body: JSON.stringify(payload),
     }),
-  updateBotSession: (cookiesJson: string) =>
-    request<User>("/api/me/bot-session", {
+  updateGroqKey: (groqApiKey: string) =>
+    request<User>("/api/me/groq-key", {
       method: "PUT",
-      body: JSON.stringify({ cookies_json: cookiesJson }),
+      body: JSON.stringify({ groq_api_key: groqApiKey }),
     }),
-  startBotLogin: () =>
-    request<BotLoginState>("/api/me/bot-login/start", { method: "POST" }),
-  getBotLoginState: () =>
-    request<BotLoginState>("/api/me/bot-login/state"),
-  sendBotLoginInput: (payload: {
-    type: "click" | "type" | "key";
-    x?: number;
-    y?: number;
-    text?: string;
-    key?: string;
-  }) =>
-    request<{ ok: boolean }>("/api/me/bot-login/input", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
-  stopBotLogin: () =>
-    request<{ stopped: boolean }>("/api/me/bot-login/stop", { method: "POST" }),
-  calendarAuthUrl: () => request<{ url: string }>("/api/calendar/auth-url"),
-  calendarSync: () =>
-    request<{ synced: number }>("/api/calendar/sync", { method: "POST" }),
-  calendarDisconnect: () =>
-    request<{ ok: boolean }>("/api/calendar/disconnect", { method: "POST" }),
 
   listMeetings: (q = "") =>
     request<Meeting[]>(
       `/api/meetings${q ? `?q=${encodeURIComponent(q)}` : ""}`
     ),
-  joinMeeting: (payload: {
-    title: string;
-    meet_url: string;
-    language: string;
-    bot_name?: string;
-  }) =>
-    request<Meeting>("/api/meetings/join", {
-      method: "POST",
-      body: JSON.stringify(payload),
-    }),
   uploadMeeting: (file: File, title: string, language: string) => {
     const form = new FormData();
     form.append("file", file);
@@ -135,10 +110,6 @@ export const api = {
     request<Meeting>(`/api/meetings/${id}`, {
       method: "PATCH",
       body: JSON.stringify({ title }),
-    }),
-  stopBot: (id: string) =>
-    request<{ stopped: boolean }>(`/api/meetings/${id}/stop`, {
-      method: "POST",
     }),
   reprocessMeeting: (id: string) =>
     request<{ status: string }>(`/api/meetings/${id}/reprocess`, {
@@ -167,4 +138,34 @@ export const api = {
     }),
   search: (q: string) =>
     request<SearchHit[]>(`/api/search?q=${encodeURIComponent(q)}`),
+
+  // Super Admin
+  adminListUsers: () => request<User[]>("/api/admin/users"),
+  adminCreateUser: (payload: {
+    email: string;
+    name: string;
+    password: string;
+    role: "user" | "superadmin";
+  }) =>
+    request<User>("/api/admin/users", {
+      method: "POST",
+      body: JSON.stringify(payload),
+    }),
+  adminUpdateUser: (
+    id: string,
+    payload: {
+      name: string;
+      role: "user" | "superadmin";
+      is_active: boolean;
+      password?: string;
+    }
+  ) =>
+    request<User>(`/api/admin/users/${id}`, {
+      method: "PATCH",
+      body: JSON.stringify(payload),
+    }),
+  adminDeleteUser: (id: string) =>
+    request<{ deleted: boolean }>(`/api/admin/users/${id}`, {
+      method: "DELETE",
+    }),
 };

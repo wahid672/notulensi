@@ -1,11 +1,63 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>Notulensi — AI Meeting Note Taker</title>
+    <title>Notulensi — Catatan Rapat AI Otomatis untuk Google Meet</title>
+    <meta
+      name="description"
+      content="Notulensi merekam audio Google Meet langsung dari Chrome Extension tanpa bot masuk ruang rapat, lalu membuat transkrip per pembicara, ringkasan, keputusan, dan Ask AI."
+    />
+    <meta
+      name="keywords"
+      content="notulensi ai, meeting note taker, transkrip google meet, ringkasan rapat ai, chrome extension meet recorder, groq whisper"
+    />
+    <meta name="robots" content="index, follow" />
+    <meta name="theme-color" content="#0F766E" />
+    <link rel="canonical" href="https://notulensi.wahidalimudin.web.id/" />
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="apple-touch-icon" href="/favicon.svg" />
+
+    <!-- Open Graph -->
+    <meta property="og:type" content="website" />
+    <meta property="og:site_name" content="Notulensi" />
+    <meta property="og:title" content="Notulensi — Catatan Rapat AI Otomatis untuk Google Meet" />
+    <meta
+      property="og:description"
+      content="Rekam rapat Google Meet langsung via Chrome Extension tanpa bot, transkrip akurat dengan Groq Whisper, ringkasan terstruktur, dan tanya jawab AI."
+    />
+    <meta property="og:url" content="https://notulensi.wahidalimudin.web.id/" />
+
+    <!-- Twitter Card -->
+    <meta name="twitter:card" content="summary_large_image" />
+    <meta name="twitter:title" content="Notulensi — Catatan Rapat AI Otomatis untuk Google Meet" />
+    <meta
+      name="twitter:description"
+      content="Transkrip, ringkasan, dan action items rapat Google Meet otomatis dengan Chrome Extension dan Groq AI."
+    />
+
+    <!-- Typography -->
+    <link rel="preconnect" href="https://fonts.googleapis.com" />
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+    <link
+      href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500&family=Plus+Jakarta+Sans:wght@400;500;600;700;800&display=swap"
+      rel="stylesheet"
+    />
+
+    <!-- Structured Data -->
+    <script type="application/ld+json">
+      {
+        "@context": "https://schema.org",
+        "@type": "SoftwareApplication",
+        "name": "Notulensi",
+        "applicationCategory": "BusinessApplication",
+        "operatingSystem": "Web, Chrome",
+        "url": "https://notulensi.wahidalimudin.web.id/",
+        "description": "Aplikasi AI meeting note taker dengan Chrome Extension untuk merekam Google Meet, transkrip per pembicara, ringkasan otomatis, dan tanya jawab AI."
+      }
+    </script>
   </head>
-  <body class="bg-slate-950 text-slate-100 antialiased">
+  <body class="bg-[#FAF9F6] text-zinc-900 antialiased selection:bg-teal-100 selection:text-teal-900">
     <div id="root"></div>
     <script type="module" src="/src/main.tsx"></script>
   </body>

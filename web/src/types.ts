@@ -2,21 +2,24 @@ export interface User {
   id: string;
   email: string;
   name: string;
-  bot_name: string;
-  auto_join_enabled: boolean;
+  role: "superadmin" | "user";
+  is_active: boolean;
   preferred_language: string;
-  google_connected: boolean;
-  bot_session_saved: boolean;
+  groq_key_set: boolean;
+  groq_key_mask?: string;
+  meeting_count?: number;
+  created_at: string;
 }
 
 export interface Capabilities {
-  groq_stt_configured: boolean;
-  llm_configured: boolean;
-  google_oauth_configured: boolean;
+  server_groq_fallback: boolean;
   embedding_configured: boolean;
-  live_bot_supported: boolean;
-  max_concurrent_bots: number;
   allow_signup: boolean;
+}
+
+export interface CaptchaChallenge {
+  question: string;
+  token: string;
 }
 
 export interface ActionItem {
@@ -33,26 +36,14 @@ export interface MeetingSummary {
   topics: string[];
 }
 
-export type MeetingStatus =
-  | "scheduled"
-  | "joining"
-  | "waiting_room"
-  | "in_call"
-  | "processing"
-  | "completed"
-  | "failed";
+export type MeetingStatus = "processing" | "completed" | "failed";
 
 export interface Meeting {
   id: string;
   title: string;
-  meet_url: string;
-  source: "manual" | "calendar" | "upload";
+  source: "extension" | "upload";
   status: MeetingStatus;
   error_message?: string;
-  scheduled_start?: string;
-  scheduled_end?: string;
-  started_at?: string;
-  ended_at?: string;
   duration_sec: number;
   language: string;
   has_audio: boolean;
@@ -83,12 +74,4 @@ export interface SearchHit {
   end_sec: number;
   content: string;
   score: number;
-}
-
-export interface BotLoginState {
-  active: boolean;
-  status: "idle" | "starting" | "ready" | "success" | "error";
-  url?: string;
-  image_b64?: string;
-  error?: string;
 }

@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"strings"
-	"time"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -27,7 +26,7 @@ func (s *Store) Ping(ctx context.Context) error {
 	return s.pool.Ping(ctx)
 }
 
-// --- Users ---
+// --- Users & Super Admin ---
 
 func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	var n int
@@ -35,48 +34,92 @@ func (s *Store) CountUsers(ctx context.Context) (int, error) {
 	return n, err
 }
 
-func (s *Store) CreateUser(ctx context.Context, email, name, passwordHash, defaultBotName string) (*User, error) {
+func (s *Store) CreateUser(ctx context.Context, email, name, passwordHash, role string) (*User, error) {
+	if role == "" {
+		role = "user"
+	}
 	u := &User{
-		ID:              uuid.New(),
-		Email:           strings.ToLower(strings.TrimSpace(email)),
-		Name:            strings.TrimSpace(name),
-		PasswordHash:    passwordHash,
-		BotName:         defaultBotName,
-		AutoJoinEnabled: true,
+		ID:           uuid.New(),
+		Email:        strings.ToLower(strings.TrimSpace(email)),
+		Name:         strings.TrimSpace(name),
+		PasswordHash: passwordHash,
+		Role:         role,
+		IsActive:     true,
 	}
 	err := s.pool.QueryRow(ctx, `
-		INSERT INTO users (id, email, name, password_hash, bot_name, auto_join_enabled)
-		VALUES ($1, $2, $3, $4, $5, $6)
+		INSERT INTO users (id, email, name, password_hash, role, is_active)
+		VALUES ($1, $2, $3, $4, $5, TRUE)
 		RETURNING created_at, updated_at
-	`, u.ID, u.Email, u.Name, u.PasswordHash, u.BotName, u.AutoJoinEnabled).Scan(&u.CreatedAt, &u.UpdatedAt)
+	`, u.ID, u.Email, u.Name, u.PasswordHash, u.Role).Scan(&u.CreatedAt, &u.UpdatedAt)
 	if err != nil {
 		return nil, err
 	}
 	return u, nil
 }
 
+func (s *Store) EnsureSuperAdmin(ctx context.Context, email, name, passwordHash string) error {
+	cleanEmail := strings.ToLower(strings.TrimSpace(email))
+	if cleanEmail == "" || passwordHash == "" {
+		return nil
+	}
+	cleanName := strings.TrimSpace(name)
+	if cleanName == "" {
+		cleanName = "Super Admin"
+	}
+	_, err := s.pool.Exec(ctx, `
+		INSERT INTO users (id, email, name, password_hash, role, is_active)
+		VALUES ($1, $2, $3, $4, 'superadmin', TRUE)
+		ON CONFLICT (email) DO UPDATE SET
+			name = EXCLUDED.name,
+			password_hash = EXCLUDED.password_hash,
+			role = 'superadmin',
+			is_active = TRUE,
+			updated_at = NOW()
+	`, uuid.New(), cleanEmail, cleanName, passwordHash)
+	return err
+}
+
 func (s *Store) GetUserByEmail(ctx context.Context, email string) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx, `
-		SELECT id, email, name, password_hash, bot_name, auto_join_enabled, preferred_language,
-		       google_refresh_token, google_access_token, google_token_expiry, bot_storage_state, created_at, updated_at
+		SELECT id, email, name, password_hash, role, is_active, preferred_language, groq_api_key, created_at, updated_at
 		FROM users WHERE email = $1
 	`, strings.ToLower(strings.TrimSpace(email))))
 }
 
 func (s *Store) GetUserByID(ctx context.Context, id uuid.UUID) (*User, error) {
 	return s.scanUser(s.pool.QueryRow(ctx, `
-		SELECT id, email, name, password_hash, bot_name, auto_join_enabled, preferred_language,
-		       google_refresh_token, google_access_token, google_token_expiry, bot_storage_state, created_at, updated_at
+		SELECT id, email, name, password_hash, role, is_active, preferred_language, groq_api_key, created_at, updated_at
 		FROM users WHERE id = $1
 	`, id))
 }
 
-func (s *Store) ListGoogleConnectedUsers(ctx context.Context) ([]User, error) {
+func (s *Store) UpdateUserSettings(ctx context.Context, userID uuid.UUID, name, preferredLang string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE users
+		SET name = $2, preferred_language = $3, updated_at = NOW()
+		WHERE id = $1
+	`, userID, name, preferredLang)
+	return err
+}
+
+func (s *Store) UpdateUserGroqKey(ctx context.Context, userID uuid.UUID, groqAPIKey string) error {
+	_, err := s.pool.Exec(ctx, `
+		UPDATE users
+		SET groq_api_key = $2, updated_at = NOW()
+		WHERE id = $1
+	`, userID, strings.TrimSpace(groqAPIKey))
+	return err
+}
+
+func (s *Store) ListUsersWithStats(ctx context.Context) ([]User, error) {
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, email, name, password_hash, bot_name, auto_join_enabled, preferred_language,
-		       google_refresh_token, google_access_token, google_token_expiry, bot_storage_state, created_at, updated_at
-		FROM users
-		WHERE google_refresh_token <> '' AND auto_join_enabled = TRUE
+		SELECT u.id, u.email, u.name, u.password_hash, u.role, u.is_active,
+		       u.preferred_language, u.groq_api_key, u.created_at, u.updated_at,
+		       COUNT(m.id)::int AS meeting_count
+		FROM users u
+		LEFT JOIN meetings m ON m.user_id = u.id
+		GROUP BY u.id
+		ORDER BY u.created_at ASC
 	`)
 	if err != nil {
 		return nil, err
@@ -85,56 +128,58 @@ func (s *Store) ListGoogleConnectedUsers(ctx context.Context) ([]User, error) {
 
 	var out []User
 	for rows.Next() {
-		u, err := scanUserRow(rows)
-		if err != nil {
+		var u User
+		if err := rows.Scan(
+			&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.IsActive,
+			&u.PreferredLanguage, &u.GroqAPIKey, &u.CreatedAt, &u.UpdatedAt, &u.MeetingCount,
+		); err != nil {
 			return nil, err
 		}
-		out = append(out, *u)
+		decorateUser(&u)
+		out = append(out, u)
 	}
 	return out, rows.Err()
 }
 
-func (s *Store) UpdateUserSettings(ctx context.Context, userID uuid.UUID, name, botName, preferredLang string, autoJoin bool) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE users
-		SET name = $2, bot_name = $3, preferred_language = $4, auto_join_enabled = $5, updated_at = NOW()
-		WHERE id = $1
-	`, userID, name, botName, preferredLang, autoJoin)
-	return err
-}
-
-func (s *Store) UpdateUserGoogleTokens(ctx context.Context, userID uuid.UUID, accessToken, refreshToken string, expiry *time.Time) error {
-	if refreshToken != "" {
+func (s *Store) AdminUpdateUser(ctx context.Context, userID uuid.UUID, name, role string, isActive bool, newPasswordHash string) error {
+	if newPasswordHash != "" {
 		_, err := s.pool.Exec(ctx, `
 			UPDATE users
-			SET google_access_token = $2, google_refresh_token = $3, google_token_expiry = $4, updated_at = NOW()
+			SET name = $2, role = $3, is_active = $4, password_hash = $5, updated_at = NOW()
 			WHERE id = $1
-		`, userID, accessToken, refreshToken, expiry)
+		`, userID, name, role, isActive, newPasswordHash)
 		return err
 	}
 	_, err := s.pool.Exec(ctx, `
 		UPDATE users
-		SET google_access_token = $2, google_token_expiry = $3, updated_at = NOW()
+		SET name = $2, role = $3, is_active = $4, updated_at = NOW()
 		WHERE id = $1
-	`, userID, accessToken, expiry)
+	`, userID, name, role, isActive)
 	return err
 }
 
-func (s *Store) UpdateUserBotSession(ctx context.Context, userID uuid.UUID, storageState string) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE users SET bot_storage_state = $2, updated_at = NOW()
-		WHERE id = $1
-	`, userID, storageState)
-	return err
-}
+func (s *Store) AdminDeleteUser(ctx context.Context, userID uuid.UUID) ([]string, error) {
+	rows, err := s.pool.Query(ctx, `SELECT audio_path FROM meetings WHERE user_id = $1 AND audio_path <> ''`, userID)
+	if err != nil {
+		return nil, err
+	}
+	var audioPaths []string
+	for rows.Next() {
+		var p string
+		if err := rows.Scan(&p); err == nil && p != "" {
+			audioPaths = append(audioPaths, p)
+		}
+	}
+	rows.Close()
 
-func (s *Store) DisconnectGoogle(ctx context.Context, userID uuid.UUID) error {
-	_, err := s.pool.Exec(ctx, `
-		UPDATE users
-		SET google_access_token = '', google_refresh_token = '', google_token_expiry = NULL, updated_at = NOW()
-		WHERE id = $1
-	`, userID)
-	return err
+	res, err := s.pool.Exec(ctx, `DELETE FROM users WHERE id = $1`, userID)
+	if err != nil {
+		return nil, err
+	}
+	if res.RowsAffected() == 0 {
+		return nil, ErrNotFound
+	}
+	return audioPaths, nil
 }
 
 type rowScanner interface {
@@ -142,26 +187,31 @@ type rowScanner interface {
 }
 
 func (s *Store) scanUser(row rowScanner) (*User, error) {
-	u, err := scanUserRow(row)
+	var u User
+	err := row.Scan(
+		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.Role, &u.IsActive,
+		&u.PreferredLanguage, &u.GroqAPIKey, &u.CreatedAt, &u.UpdatedAt,
+	)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, ErrNotFound
 	}
-	return u, err
-}
-
-func scanUserRow(row rowScanner) (*User, error) {
-	var u User
-	err := row.Scan(
-		&u.ID, &u.Email, &u.Name, &u.PasswordHash, &u.BotName, &u.AutoJoinEnabled,
-		&u.PreferredLanguage, &u.GoogleRefreshToken, &u.GoogleAccessToken, &u.GoogleTokenExpiry,
-		&u.BotStorageState, &u.CreatedAt, &u.UpdatedAt,
-	)
 	if err != nil {
 		return nil, err
 	}
-	u.GoogleConnected = u.GoogleRefreshToken != ""
-	u.BotSessionSaved = strings.TrimSpace(u.BotStorageState) != ""
+	decorateUser(&u)
 	return &u, nil
+}
+
+func decorateUser(u *User) {
+	k := strings.TrimSpace(u.GroqAPIKey)
+	u.GroqKeySet = k != ""
+	if k != "" {
+		if len(k) > 8 {
+			u.GroqKeyMask = k[:4] + "••••" + k[len(k)-4:]
+		} else {
+			u.GroqKeyMask = "••••"
+		}
+	}
 }
 
 // --- Meetings ---
@@ -171,48 +221,21 @@ func (s *Store) CreateMeeting(ctx context.Context, m *Meeting) error {
 		m.ID = uuid.New()
 	}
 	if m.Status == "" {
-		m.Status = "scheduled"
+		m.Status = "processing"
 	}
 	if m.Source == "" {
-		m.Source = "manual"
+		m.Source = "upload"
 	}
 	return s.pool.QueryRow(ctx, `
-		INSERT INTO meetings (
-			id, user_id, title, meet_url, calendar_event_id, source, status,
-			scheduled_start, scheduled_end, language, audio_path
-		)
-		VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11)
+		INSERT INTO meetings (id, user_id, title, source, status, language, audio_path)
+		VALUES ($1, $2, $3, $4, $5, $6, $7)
 		RETURNING created_at, updated_at
-	`, m.ID, m.UserID, m.Title, m.MeetURL, m.CalendarEventID, m.Source, m.Status,
-		m.ScheduledStart, m.ScheduledEnd, m.Language, m.AudioPath).Scan(&m.CreatedAt, &m.UpdatedAt)
-}
-
-func (s *Store) UpsertCalendarMeeting(ctx context.Context, m *Meeting) error {
-	if m.ID == uuid.Nil {
-		m.ID = uuid.New()
-	}
-	_, err := s.pool.Exec(ctx, `
-		INSERT INTO meetings (
-			id, user_id, title, meet_url, calendar_event_id, source, status,
-			scheduled_start, scheduled_end, language
-		)
-		VALUES ($1, $2, $3, $4, $5, 'calendar', 'scheduled', $6, $7, $8)
-		ON CONFLICT (user_id, calendar_event_id) WHERE calendar_event_id <> ''
-		DO UPDATE SET
-			title = EXCLUDED.title,
-			meet_url = EXCLUDED.meet_url,
-			scheduled_start = EXCLUDED.scheduled_start,
-			scheduled_end = EXCLUDED.scheduled_end,
-			updated_at = NOW()
-		WHERE meetings.status = 'scheduled'
-	`, m.ID, m.UserID, m.Title, m.MeetURL, m.CalendarEventID, m.ScheduledStart, m.ScheduledEnd, m.Language)
-	return err
+	`, m.ID, m.UserID, m.Title, m.Source, m.Status, m.Language, m.AudioPath).Scan(&m.CreatedAt, &m.UpdatedAt)
 }
 
 func (s *Store) GetMeeting(ctx context.Context, userID, meetingID uuid.UUID) (*Meeting, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, user_id, title, meet_url, calendar_event_id, source, status, error_message,
-		       scheduled_start, scheduled_end, started_at, ended_at, duration_sec, language,
+		SELECT id, user_id, title, source, status, error_message, duration_sec, language,
 		       audio_path, summary_json, created_at, updated_at
 		FROM meetings
 		WHERE id = $1 AND user_id = $2
@@ -226,8 +249,7 @@ func (s *Store) GetMeeting(ctx context.Context, userID, meetingID uuid.UUID) (*M
 
 func (s *Store) GetMeetingByID(ctx context.Context, meetingID uuid.UUID) (*Meeting, error) {
 	row := s.pool.QueryRow(ctx, `
-		SELECT id, user_id, title, meet_url, calendar_event_id, source, status, error_message,
-		       scheduled_start, scheduled_end, started_at, ended_at, duration_sec, language,
+		SELECT id, user_id, title, source, status, error_message, duration_sec, language,
 		       audio_path, summary_json, created_at, updated_at
 		FROM meetings
 		WHERE id = $1
@@ -244,23 +266,21 @@ func (s *Store) ListMeetings(ctx context.Context, userID uuid.UUID, query string
 	var err error
 	if strings.TrimSpace(query) == "" {
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, user_id, title, meet_url, calendar_event_id, source, status, error_message,
-			       scheduled_start, scheduled_end, started_at, ended_at, duration_sec, language,
+			SELECT id, user_id, title, source, status, error_message, duration_sec, language,
 			       audio_path, summary_json, created_at, updated_at
 			FROM meetings
 			WHERE user_id = $1
-			ORDER BY COALESCE(scheduled_start, created_at) DESC
+			ORDER BY created_at DESC
 			LIMIT 100
 		`, userID)
 	} else {
 		pattern := "%" + strings.TrimSpace(query) + "%"
 		rows, err = s.pool.Query(ctx, `
-			SELECT id, user_id, title, meet_url, calendar_event_id, source, status, error_message,
-			       scheduled_start, scheduled_end, started_at, ended_at, duration_sec, language,
+			SELECT id, user_id, title, source, status, error_message, duration_sec, language,
 			       audio_path, summary_json, created_at, updated_at
 			FROM meetings
 			WHERE user_id = $1 AND (title ILIKE $2 OR COALESCE(summary_json->>'overview', '') ILIKE $2)
-			ORDER BY COALESCE(scheduled_start, created_at) DESC
+			ORDER BY created_at DESC
 			LIMIT 100
 		`, userID, pattern)
 	}
@@ -280,49 +300,10 @@ func (s *Store) ListMeetings(ctx context.Context, userID uuid.UUID, query string
 	return out, rows.Err()
 }
 
-// ListDueScheduledMeetings returns calendar meetings starting within the next window (or slightly past start) that haven't been joined yet.
-func (s *Store) ListDueScheduledMeetings(ctx context.Context, leadTime time.Duration) ([]Meeting, error) {
-	now := time.Now()
-	upper := now.Add(leadTime)
-	lower := now.Add(-15 * time.Minute)
-	rows, err := s.pool.Query(ctx, `
-		SELECT m.id, m.user_id, m.title, m.meet_url, m.calendar_event_id, m.source, m.status, m.error_message,
-		       m.scheduled_start, m.scheduled_end, m.started_at, m.ended_at, m.duration_sec, m.language,
-		       m.audio_path, m.summary_json, m.created_at, m.updated_at
-		FROM meetings m
-		JOIN users u ON u.id = m.user_id
-		WHERE m.status = 'scheduled'
-		  AND m.meet_url <> ''
-		  AND u.auto_join_enabled = TRUE
-		  AND m.scheduled_start IS NOT NULL
-		  AND m.scheduled_start <= $1
-		  AND m.scheduled_start >= $2
-		ORDER BY m.scheduled_start ASC
-	`, upper, lower)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-
-	var out []Meeting
-	for rows.Next() {
-		m, err := scanMeetingRow(rows)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *m)
-	}
-	return out, rows.Err()
-}
-
 func (s *Store) UpdateMeetingStatus(ctx context.Context, meetingID uuid.UUID, status, errMsg string) error {
 	_, err := s.pool.Exec(ctx, `
 		UPDATE meetings
-		SET status = $2,
-		    error_message = $3,
-		    started_at = CASE WHEN $2 = 'in_call' AND started_at IS NULL THEN NOW() ELSE started_at END,
-		    ended_at = CASE WHEN $2 IN ('completed', 'failed', 'processing') AND ended_at IS NULL AND started_at IS NOT NULL THEN NOW() ELSE ended_at END,
-		    updated_at = NOW()
+		SET status = $2, error_message = $3, updated_at = NOW()
 		WHERE id = $1
 	`, meetingID, status, errMsg)
 	return err
@@ -378,9 +359,8 @@ func scanMeetingRow(row rowScanner) (*Meeting, error) {
 	var m Meeting
 	var summaryBytes []byte
 	err := row.Scan(
-		&m.ID, &m.UserID, &m.Title, &m.MeetURL, &m.CalendarEventID, &m.Source, &m.Status, &m.ErrorMessage,
-		&m.ScheduledStart, &m.ScheduledEnd, &m.StartedAt, &m.EndedAt, &m.DurationSec, &m.Language,
-		&m.AudioPath, &summaryBytes, &m.CreatedAt, &m.UpdatedAt,
+		&m.ID, &m.UserID, &m.Title, &m.Source, &m.Status, &m.ErrorMessage,
+		&m.DurationSec, &m.Language, &m.AudioPath, &summaryBytes, &m.CreatedAt, &m.UpdatedAt,
 	)
 	if err != nil {
 		return nil, err
@@ -572,8 +552,7 @@ func (s *Store) ListRecentMeetingOverviews(ctx context.Context, userID uuid.UUID
 		limit = 10
 	}
 	rows, err := s.pool.Query(ctx, `
-		SELECT id, user_id, title, meet_url, calendar_event_id, source, status, error_message,
-		       scheduled_start, scheduled_end, started_at, ended_at, duration_sec, language,
+		SELECT id, user_id, title, source, status, error_message, duration_sec, language,
 		       audio_path, summary_json, created_at, updated_at
 		FROM meetings
 		WHERE user_id = $1 AND status = 'completed'

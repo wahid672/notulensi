@@ -1,50 +1,59 @@
 <!doctype html>
-<html lang="en">
+<html lang="id">
   <head>
     <meta charset="UTF-8" />
     <title>Notulensi Recorder</title>
     <style>
       * { box-sizing: border-box; font-family: system-ui, -apple-system, sans-serif; }
       body {
-        width: 340px;
+        width: 344px;
         margin: 0;
         padding: 16px;
-        background: #020617;
-        color: #f1f5f9;
+        background: #FAF9F6;
+        color: #18181B;
       }
       .header { display: flex; align-items: center; justify-content: space-between; margin-bottom: 14px; }
-      .brand { font-weight: 700; font-size: 15px; color: #10b981; }
-      .sub { font-size: 11px; color: #94a3b8; }
-      label { display: block; font-size: 11px; color: #94a3b8; margin-bottom: 4px; margin-top: 10px; }
+      .brand-wrap { display: flex; align-items: center; gap: 8px; }
+      .brand { font-weight: 800; font-size: 15px; color: #0F766E; }
+      .sub { font-size: 11px; color: #71717A; }
+      label { display: block; font-size: 11px; font-weight: 600; color: #3F3F46; margin-bottom: 4px; margin-top: 10px; }
       input, select {
-        width: 100%; padding: 8px 10px; border-radius: 8px;
-        border: 1px solid #334155; background: #0f172a; color: #f8fafc; font-size: 12px;
+        width: 100%; padding: 8px 10px; border-radius: 9px;
+        border: 1px solid #D4D4D8; background: #FFFFFF; color: #18181B; font-size: 12px;
       }
       button {
-        width: 100%; padding: 10px; border-radius: 8px; border: 0;
+        width: 100%; padding: 10px; border-radius: 9px; border: 0;
         font-weight: 600; font-size: 13px; cursor: pointer; margin-top: 12px;
       }
-      .btn-primary { background: #10b981; color: #020617; }
-      .btn-danger { background: #ef4444; color: #fff; }
-      .btn-ghost { background: #1e293b; color: #cbd5e1; font-size: 11px; padding: 7px; }
-      .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: #cbd5e1; }
-      .row input[type="checkbox"] { width: auto; margin: 0; }
+      .btn-primary { background: #0F766E; color: #FFFFFF; }
+      .btn-danger { background: #DC2626; color: #FFFFFF; }
+      .btn-ghost { background: #F4F4F5; color: #3F3F46; font-size: 11px; padding: 7px; border: 1px solid #E4E4E7; }
+      .row { display: flex; align-items: center; gap: 8px; margin-top: 10px; font-size: 12px; color: #3F3F46; }
+      .row input[type="checkbox"] { width: auto; margin: 0; accent-color: #0F766E; }
       .card {
-        border: 1px solid #1e293b; background: #0f172a; border-radius: 10px; padding: 12px;
+        border: 1px solid #E4E4E7; background: #FFFFFF; border-radius: 12px; padding: 14px;
       }
-      .timer { font-size: 24px; font-weight: 700; font-family: monospace; color: #f87171; text-align: center; margin: 8px 0; }
-      .msg { margin-top: 10px; font-size: 11px; padding: 8px; border-radius: 8px; }
-      .msg.err { background: rgba(239,68,68,0.12); color: #fca5a5; border: 1px solid rgba(239,68,68,0.3); }
-      .msg.ok { background: rgba(16,185,129,0.12); color: #6ee7b7; border: 1px solid rgba(16,185,129,0.3); }
-      a { color: #34d399; text-decoration: none; }
+      .captcha-row { display: flex; gap: 8px; align-items: center; }
+      .captcha-q {
+        background: #FAF9F6; border: 1px solid #E4E4E7; padding: 7px 10px;
+        border-radius: 8px; font-family: monospace; font-weight: 700; font-size: 12px; white-space: nowrap;
+      }
+      .timer { font-size: 24px; font-weight: 700; font-family: monospace; color: #DC2626; text-align: center; margin: 8px 0; }
+      .msg { margin-top: 10px; font-size: 11px; padding: 8px 10px; border-radius: 9px; }
+      .msg.err { background: #FEF2F2; color: #B91C1C; border: 1px solid #FECACA; }
+      .msg.ok { background: #F0FDFA; color: #0F766E; border: 1px solid #99F6E4; }
+      a { color: #0F766E; font-weight: 600; text-decoration: none; }
       .hidden { display: none; }
     </style>
   </head>
   <body>
     <div class="header">
-      <div>
-        <div class="brand">Notulensi Recorder</div>
-        <div class="sub" id="userLabel">Not signed in</div>
+      <div class="brand-wrap">
+        <img src="icon48.png" width="26" height="26" alt="Notulensi" style="border-radius:6px;" />
+        <div>
+          <div class="brand">Notulensi</div>
+          <div class="sub" id="userLabel">Belum masuk</div>
+        </div>
       </div>
       <a id="openDash" href="#" target="_blank" style="font-size:11px;">Dashboard ↗</a>
     </div>
@@ -52,13 +61,18 @@
     <!-- Login View -->
     <div id="loginView" class="card hidden">
       <form id="loginForm">
-        <label>Server URL</label>
+        <label style="margin-top:0;">URL Server</label>
         <input id="serverUrl" type="url" required placeholder="https://notulensi.wahidalimudin.web.id" />
         <label>Email</label>
-        <input id="email" type="email" required placeholder="you@company.com" />
+        <input id="email" type="email" required placeholder="nama@perusahaan.com" />
         <label>Password</label>
         <input id="password" type="password" required />
-        <button type="submit" class="btn-primary">Sign In</button>
+        <label>Verifikasi Matematika</label>
+        <div class="captcha-row">
+          <div class="captcha-q" id="captchaQuestion">...</div>
+          <input id="captchaAnswer" type="number" required placeholder="Jawaban" />
+        </div>
+        <button type="submit" class="btn-primary">Masuk</button>
       </form>
     </div>
 
@@ -66,11 +80,11 @@
     <div id="recorderView" class="card hidden">
       <div id="idleBox">
         <div class="sub" id="tabTitle" style="margin-bottom:6px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis;"></div>
-        <label style="margin-top:4px;">Meeting Title (optional)</label>
-        <input id="meetingTitle" type="text" placeholder="Weekly Sync" />
-        <label>Language</label>
+        <label style="margin-top:4px;">Judul Rapat (opsional)</label>
+        <input id="meetingTitle" type="text" placeholder="Sinkronisasi Mingguan" />
+        <label>Bahasa</label>
         <select id="language">
-          <option value="">Auto-detect</option>
+          <option value="">Deteksi Otomatis</option>
           <option value="id">Bahasa Indonesia (id)</option>
           <option value="en">English (en)</option>
         </select>
@@ -82,18 +96,18 @@
       </div>
 
       <div id="recordingBox" class="hidden">
-        <div class="sub" style="text-align:center;">Recording meeting tab audio...</div>
+        <div class="sub" style="text-align:center;">Merekam audio tab rapat...</div>
         <div class="timer" id="timerDisplay">00:00</div>
-        <button id="stopBtn" class="btn-danger">Stop & Upload to Notulensi</button>
+        <button id="stopBtn" class="btn-danger">Stop & Upload ke Notulensi</button>
       </div>
 
       <div id="uploadingBox" class="hidden">
         <div class="sub" style="text-align:center; padding: 14px 0;">
-          Uploading audio to Notulensi & Groq Whisper...
+          Mengunggah audio ke server & Groq Whisper...
         </div>
       </div>
 
-      <button id="logoutBtn" class="btn-ghost">Sign Out</button>
+      <button id="logoutBtn" class="btn-ghost">Keluar</button>
     </div>
 
     <div id="statusMsg" class="msg hidden"></div>

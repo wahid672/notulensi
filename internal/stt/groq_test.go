@@ -42,7 +42,7 @@ func TestGroqClientTranscribeSmallOgg(t *testing.T) {
 	client := NewGroqClient("test-key", "whisper-large-v3-turbo")
 	client.endpoint = srv.URL
 
-	res, err := client.TranscribeFile(context.Background(), tmpFile, "id")
+	res, err := client.TranscribeFile(context.Background(), "", tmpFile, "id")
 	if err != nil {
 		t.Fatalf("TranscribeFile failed: %v", err)
 	}

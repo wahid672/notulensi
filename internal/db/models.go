@@ -7,21 +7,19 @@ import (
 )
 
 type User struct {
-	ID                 uuid.UUID  `json:"id"`
-	Email              string     `json:"email"`
-	Name               string     `json:"name"`
-	PasswordHash       string     `json:"-"`
-	BotName            string     `json:"bot_name"`
-	AutoJoinEnabled    bool       `json:"auto_join_enabled"`
-	PreferredLanguage  string     `json:"preferred_language"`
-	GoogleRefreshToken string     `json:"-"`
-	GoogleAccessToken  string     `json:"-"`
-	GoogleTokenExpiry  *time.Time `json:"-"`
-	GoogleConnected    bool       `json:"google_connected"`
-	BotStorageState    string     `json:"-"`
-	BotSessionSaved    bool       `json:"bot_session_saved"`
-	CreatedAt          time.Time  `json:"created_at"`
-	UpdatedAt          time.Time  `json:"updated_at"`
+	ID                uuid.UUID `json:"id"`
+	Email             string    `json:"email"`
+	Name              string    `json:"name"`
+	PasswordHash      string    `json:"-"`
+	Role              string    `json:"role"` // "superadmin" | "user"
+	IsActive          bool      `json:"is_active"`
+	PreferredLanguage string    `json:"preferred_language"`
+	GroqAPIKey        string    `json:"-"`
+	GroqKeySet        bool      `json:"groq_key_set"`
+	GroqKeyMask       string    `json:"groq_key_mask,omitempty"`
+	MeetingCount      int       `json:"meeting_count,omitempty"`
+	CreatedAt         time.Time `json:"created_at"`
+	UpdatedAt         time.Time `json:"updated_at"`
 }
 
 type ActionItem struct {
@@ -39,25 +37,19 @@ type MeetingSummary struct {
 }
 
 type Meeting struct {
-	ID              uuid.UUID       `json:"id"`
-	UserID          uuid.UUID       `json:"user_id"`
-	Title           string          `json:"title"`
-	MeetURL         string          `json:"meet_url"`
-	CalendarEventID string          `json:"calendar_event_id,omitempty"`
-	Source          string          `json:"source"`
-	Status          string          `json:"status"`
-	ErrorMessage    string          `json:"error_message,omitempty"`
-	ScheduledStart  *time.Time      `json:"scheduled_start,omitempty"`
-	ScheduledEnd    *time.Time      `json:"scheduled_end,omitempty"`
-	StartedAt       *time.Time      `json:"started_at,omitempty"`
-	EndedAt         *time.Time      `json:"ended_at,omitempty"`
-	DurationSec     float64         `json:"duration_sec"`
-	Language        string          `json:"language"`
-	AudioPath       string          `json:"-"`
-	HasAudio        bool            `json:"has_audio"`
-	Summary         *MeetingSummary `json:"summary,omitempty"`
-	CreatedAt       time.Time       `json:"created_at"`
-	UpdatedAt       time.Time       `json:"updated_at"`
+	ID           uuid.UUID       `json:"id"`
+	UserID       uuid.UUID       `json:"user_id"`
+	Title        string          `json:"title"`
+	Source       string          `json:"source"` // "extension" | "upload"
+	Status       string          `json:"status"` // "processing" | "completed" | "failed"
+	ErrorMessage string          `json:"error_message,omitempty"`
+	DurationSec  float64         `json:"duration_sec"`
+	Language     string          `json:"language"`
+	AudioPath    string          `json:"-"`
+	HasAudio     bool            `json:"has_audio"`
+	Summary      *MeetingSummary `json:"summary,omitempty"`
+	CreatedAt    time.Time       `json:"created_at"`
+	UpdatedAt    time.Time       `json:"updated_at"`
 }
 
 type TranscriptSegment struct {

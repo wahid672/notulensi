@@ -4,7 +4,6 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
-	"github.com/notulensi/notulensi/internal/bot"
 	"github.com/notulensi/notulensi/internal/stt"
 )
 
@@ -15,7 +14,7 @@ func TestAlignSpeakerSpansAndMerge(t *testing.T) {
 		{Start: 2.3, End: 4.5, Text: "selamat pagi."},
 		{Start: 5.0, End: 8.0, Text: "Pagi juga, kita mulai ya."},
 	}
-	spans := []bot.SpeakerSpan{
+	spans := []SpeakerSpan{
 		{Speaker: "Budi", StartSec: 0.0, EndSec: 4.6},
 		{Speaker: "Siti", StartSec: 4.8, EndSec: 8.5},
 	}

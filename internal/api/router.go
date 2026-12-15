@@ -13,8 +13,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"strings"
 	"time"
 
@@ -22,27 +20,23 @@ import (
 	"github.com/go-chi/chi/v5/middleware"
 	"github.com/google/uuid"
 	"github.com/notulensi/notulensi/internal/ai"
+	"github.com/notulensi/notulensi/internal/aligner"
 	"github.com/notulensi/notulensi/internal/api/extdist"
 	"github.com/notulensi/notulensi/internal/api/webdist"
 	"github.com/notulensi/notulensi/internal/auth"
-	"github.com/notulensi/notulensi/internal/bot"
-	"github.com/notulensi/notulensi/internal/calendar"
 	"github.com/notulensi/notulensi/internal/config"
 	"github.com/notulensi/notulensi/internal/db"
 	"github.com/notulensi/notulensi/internal/pipeline"
 	"github.com/notulensi/notulensi/internal/stt"
 )
 
-var meetLinkPattern = regexp.MustCompile(`^https://meet\.google\.com/[a-z]{3}-[a-z]{4}-[a-z]{3}(\?.*)?$`)
-
 type Server struct {
 	cfg       *config.Config
 	store     *db.Store
 	groq      *stt.GroqClient
 	ai        *ai.Client
-	calendar  *calendar.Service
 	processor *pipeline.Processor
-	loginMgr  *bot.LoginManager
+	limiter   *auth.RateLimiter
 	log       *slog.Logger
 }
 
@@ -51,9 +45,7 @@ func NewServer(
 	store *db.Store,
 	groq *stt.GroqClient,
 	aiClient *ai.Client,
-	cal *calendar.Service,
 	proc *pipeline.Processor,
-	loginMgr *bot.LoginManager,
 	log *slog.Logger,
 ) *Server {
 	return &Server{
@@ -61,9 +53,8 @@ func NewServer(
 		store:     store,
 		groq:      groq,
 		ai:        aiClient,
-		calendar:  cal,
 		processor: proc,
-		loginMgr:  loginMgr,
+		limiter:   auth.NewRateLimiter(10, time.Minute),
 		log:       log,
 	}
 }
@@ -75,36 +66,31 @@ func (s *Server) Router() http.Handler {
 	r.Use(middleware.Recoverer)
 	r.Use(corsMiddleware)
 
+	// SEO static files
+	r.Get("/robots.txt", s.handleRobots)
+	r.Get("/sitemap.xml", s.handleSitemap)
+
 	r.Route("/api", func(r chi.Router) {
 		r.Get("/health", s.handleHealth)
 		r.Get("/system/capabilities", s.handleCapabilities)
 		r.Get("/extension/download", s.handleDownloadExtension)
+		r.Get("/auth/captcha", s.handleGetCaptcha)
 		r.Post("/auth/register", s.handleRegister)
 		r.Post("/auth/login", s.handleLogin)
-		r.Get("/calendar/callback", s.handleCalendarCallback)
 
 		r.Group(func(r chi.Router) {
 			r.Use(auth.Middleware(s.cfg.JWTSecret))
+			r.Use(s.requireActiveUser)
 
 			r.Get("/me", s.handleMe)
 			r.Put("/me/settings", s.handleUpdateSettings)
-			r.Put("/me/bot-session", s.handleUpdateBotSession)
-			r.Post("/me/bot-login/start", s.handleBotLoginStart)
-			r.Get("/me/bot-login/state", s.handleBotLoginState)
-			r.Post("/me/bot-login/input", s.handleBotLoginInput)
-			r.Post("/me/bot-login/stop", s.handleBotLoginStop)
-
-			r.Get("/calendar/auth-url", s.handleCalendarAuthURL)
-			r.Post("/calendar/sync", s.handleCalendarSync)
-			r.Post("/calendar/disconnect", s.handleCalendarDisconnect)
+			r.Put("/me/groq-key", s.handleUpdateGroqKey)
 
 			r.Get("/meetings", s.handleListMeetings)
-			r.Post("/meetings/join", s.handleJoinMeeting)
 			r.Post("/meetings/upload", s.handleUploadMeeting)
 			r.Get("/meetings/{id}", s.handleGetMeeting)
 			r.Patch("/meetings/{id}", s.handleUpdateMeeting)
 			r.Delete("/meetings/{id}", s.handleDeleteMeeting)
-			r.Post("/meetings/{id}/stop", s.handleStopMeetingBot)
 			r.Post("/meetings/{id}/reprocess", s.handleReprocessMeeting)
 			r.Get("/meetings/{id}/audio", s.handleGetAudio)
 			r.Get("/meetings/{id}/chat", s.handleListMeetingChat)
@@ -113,6 +99,15 @@ func (s *Server) Router() http.Handler {
 			r.Get("/chat", s.handleListGlobalChat)
 			r.Post("/chat", s.handleAskGlobal)
 			r.Get("/search", s.handleSearch)
+
+			// Super Admin routes
+			r.Route("/admin", func(r chi.Router) {
+				r.Use(s.requireSuperAdmin)
+				r.Get("/users", s.handleAdminListUsers)
+				r.Post("/users", s.handleAdminCreateUser)
+				r.Patch("/users/{id}", s.handleAdminUpdateUser)
+				r.Delete("/users/{id}", s.handleAdminDeleteUser)
+			})
 		})
 	})
 
@@ -146,14 +141,62 @@ func (s *Server) Router() http.Handler {
 	return r
 }
 
+func (s *Server) requireActiveUser(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid, ok := auth.UserIDFromContext(r.Context())
+		if !ok {
+			writeError(w, http.StatusUnauthorized, "unauthorized")
+			return
+		}
+		user, err := s.store.GetUserByID(r.Context(), uid)
+		if err != nil || !user.IsActive {
+			writeError(w, http.StatusForbidden, "akun tidak aktif atau tidak ditemukan")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) requireSuperAdmin(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		uid, _ := auth.UserIDFromContext(r.Context())
+		user, err := s.store.GetUserByID(r.Context(), uid)
+		if err != nil || user.Role != "superadmin" {
+			writeError(w, http.StatusForbidden, "hanya super admin yang memiliki akses")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func (s *Server) handleRobots(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+	_, _ = fmt.Fprintf(w, "User-agent: *\nAllow: /\nDisallow: /api/\nSitemap: %s/sitemap.xml\n", s.cfg.AppBaseURL)
+}
+
+func (s *Server) handleSitemap(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/xml; charset=utf-8")
+	_, _ = fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?>
+<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
+  <url><loc>%s/</loc><changefreq>weekly</changefreq><priority>1.0</priority></url>
+  <url><loc>%s/login</loc><changefreq>monthly</changefreq><priority>0.6</priority></url>
+</urlset>`, s.cfg.AppBaseURL, s.cfg.AppBaseURL)
+}
+
 func (s *Server) handleHealth(w http.ResponseWriter, r *http.Request) {
 	if err := s.store.Ping(r.Context()); err != nil {
 		writeError(w, http.StatusServiceUnavailable, "database unavailable")
 		return
 	}
+	writeJSON(w, http.StatusOK, map[string]any{"status": "ok"})
+}
+
+func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
+	userCount, _ := s.store.CountUsers(r.Context())
 	writeJSON(w, http.StatusOK, map[string]any{
-		"status":      "ok",
-		"active_bots": s.processor.BotManager().ActiveCount(),
+		"server_groq_fallback": s.groq.Configured(),
+		"embedding_configured": s.cfg.EmbeddingConfigured(),
+		"allow_signup":         s.cfg.AllowSignup || userCount == 0,
 	})
 }
 
@@ -204,33 +247,53 @@ func (s *Server) handleDownloadExtension(w http.ResponseWriter, r *http.Request)
 	_, _ = w.Write(buf.Bytes())
 }
 
-func (s *Server) handleCapabilities(w http.ResponseWriter, r *http.Request) {
-	userCount, _ := s.store.CountUsers(r.Context())
-	writeJSON(w, http.StatusOK, map[string]any{
-		"groq_stt_configured":     s.groq.Configured(),
-		"llm_configured":          s.ai.Configured(),
-		"google_oauth_configured": s.cfg.GoogleOAuthConfigured(),
-		"embedding_configured":    s.cfg.EmbeddingConfigured(),
-		"live_bot_supported":      runtime.GOOS == "linux",
-		"max_concurrent_bots":     s.cfg.MaxConcurrentBots,
-		"allow_signup":            s.cfg.AllowSignup || userCount == 0,
+func (s *Server) handleGetCaptcha(w http.ResponseWriter, r *http.Request) {
+	q, tok, err := auth.GenerateMathCaptcha(s.cfg.JWTSecret)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "gagal membuat captcha")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{
+		"question": q,
+		"token":    tok,
 	})
 }
 
+func (s *Server) checkAuthRateLimit(w http.ResponseWriter, r *http.Request) bool {
+	ip := auth.ClientIP(r)
+	allowed, retrySec := s.limiter.Allow(ip)
+	if !allowed {
+		w.Header().Set("Retry-After", fmt.Sprintf("%d", retrySec))
+		writeError(w, http.StatusTooManyRequests, fmt.Sprintf("Terlalu banyak percobaan. Coba lagi dalam %d detik.", retrySec))
+		return false
+	}
+	return true
+}
+
 func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuthRateLimit(w, r) {
+		return
+	}
 	var req struct {
-		Email    string `json:"email"`
-		Name     string `json:"name"`
-		Password string `json:"password"`
+		Email         string `json:"email"`
+		Name          string `json:"name"`
+		Password      string `json:"password"`
+		CaptchaToken  string `json:"captcha_token"`
+		CaptchaAnswer string `json:"captcha_answer"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
+	if err := auth.VerifyMathCaptcha(s.cfg.JWTSecret, req.CaptchaToken, req.CaptchaAnswer); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+
 	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
 	req.Name = strings.TrimSpace(req.Name)
 	if req.Email == "" || !strings.Contains(req.Email, "@") || len(req.Password) < 6 {
-		writeError(w, http.StatusBadRequest, "valid email and password (min 6 chars) required")
+		writeError(w, http.StatusBadRequest, "email valid dan password minimal 6 karakter wajib diisi")
 		return
 	}
 	if req.Name == "" {
@@ -243,7 +306,7 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if count > 0 && !s.cfg.AllowSignup {
-		writeError(w, http.StatusForbidden, "signups are disabled on this server")
+		writeError(w, http.StatusForbidden, "pendaftaran akun baru sedang ditutup")
 		return
 	}
 
@@ -253,9 +316,14 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	user, err := s.store.CreateUser(r.Context(), req.Email, req.Name, hash, s.cfg.DefaultBotName)
+	role := "user"
+	if count == 0 && s.cfg.SuperAdminEmail == "" {
+		role = "superadmin"
+	}
+
+	user, err := s.store.CreateUser(r.Context(), req.Email, req.Name, hash, role)
 	if err != nil {
-		writeError(w, http.StatusConflict, "email already registered")
+		writeError(w, http.StatusConflict, "email sudah terdaftar")
 		return
 	}
 	tok, err := auth.IssueToken(s.cfg.JWTSecret, user.ID, user.Email)
@@ -267,19 +335,34 @@ func (s *Server) handleRegister(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogin(w http.ResponseWriter, r *http.Request) {
+	if !s.checkAuthRateLimit(w, r) {
+		return
+	}
 	var req struct {
-		Email    string `json:"email"`
-		Password string `json:"password"`
+		Email         string `json:"email"`
+		Password      string `json:"password"`
+		CaptchaToken  string `json:"captcha_token"`
+		CaptchaAnswer string `json:"captcha_answer"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	user, err := s.store.GetUserByEmail(r.Context(), req.Email)
-	if err != nil || !auth.CheckPassword(user.PasswordHash, req.Password) {
-		writeError(w, http.StatusUnauthorized, "invalid email or password")
+	if err := auth.VerifyMathCaptcha(s.cfg.JWTSecret, req.CaptchaToken, req.CaptchaAnswer); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+
+	user, err := s.store.GetUserByEmail(r.Context(), req.Email)
+	if err != nil || !auth.CheckPassword(user.PasswordHash, req.Password) {
+		writeError(w, http.StatusUnauthorized, "email atau password salah")
+		return
+	}
+	if !user.IsActive {
+		writeError(w, http.StatusForbidden, "akun Anda dinonaktifkan oleh admin")
+		return
+	}
+
 	tok, err := auth.IssueToken(s.cfg.JWTSecret, user.ID, user.Email)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to issue token")
@@ -302,18 +385,13 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
 	var req struct {
 		Name              string `json:"name"`
-		BotName           string `json:"bot_name"`
 		PreferredLanguage string `json:"preferred_language"`
-		AutoJoinEnabled   bool   `json:"auto_join_enabled"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if strings.TrimSpace(req.BotName) == "" {
-		req.BotName = s.cfg.DefaultBotName
-	}
-	if err := s.store.UpdateUserSettings(r.Context(), uid, strings.TrimSpace(req.Name), strings.TrimSpace(req.BotName), strings.TrimSpace(req.PreferredLanguage), req.AutoJoinEnabled); err != nil {
+	if err := s.store.UpdateUserSettings(r.Context(), uid, strings.TrimSpace(req.Name), strings.TrimSpace(req.PreferredLanguage)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -321,24 +399,16 @@ func (s *Server) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, user)
 }
 
-func (s *Server) handleUpdateBotSession(w http.ResponseWriter, r *http.Request) {
+func (s *Server) handleUpdateGroqKey(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
 	var req struct {
-		CookiesJSON string `json:"cookies_json"`
+		GroqAPIKey string `json:"groq_api_key"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	trimmed := strings.TrimSpace(req.CookiesJSON)
-	if trimmed != "" {
-		var js any
-		if err := json.Unmarshal([]byte(trimmed), &js); err != nil {
-			writeError(w, http.StatusBadRequest, "cookies_json must be valid JSON")
-			return
-		}
-	}
-	if err := s.store.UpdateUserBotSession(r.Context(), uid, trimmed); err != nil {
+	if err := s.store.UpdateUserGroqKey(r.Context(), uid, strings.TrimSpace(req.GroqAPIKey)); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
@@ -346,92 +416,145 @@ func (s *Server) handleUpdateBotSession(w http.ResponseWriter, r *http.Request) 
 	writeJSON(w, http.StatusOK, user)
 }
 
-func (s *Server) handleBotLoginStart(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	if err := s.loginMgr.Start(uid); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+// --- Super Admin User Management ---
+
+func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
+	users, err := s.store.ListUsersWithStats(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, s.loginMgr.State(uid))
+	if users == nil {
+		users = []db.User{}
+	}
+	writeJSON(w, http.StatusOK, users)
 }
 
-func (s *Server) handleBotLoginState(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	writeJSON(w, http.StatusOK, s.loginMgr.State(uid))
-}
-
-func (s *Server) handleBotLoginInput(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	var req bot.LoginInput
+func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
+	var req struct {
+		Email    string `json:"email"`
+		Name     string `json:"name"`
+		Password string `json:"password"`
+		Role     string `json:"role"`
+	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	if err := s.loginMgr.SendInput(uid, req); err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+	req.Email = strings.TrimSpace(strings.ToLower(req.Email))
+	req.Name = strings.TrimSpace(req.Name)
+	if req.Email == "" || !strings.Contains(req.Email, "@") || len(req.Password) < 6 {
+		writeError(w, http.StatusBadRequest, "email valid dan password min 6 karakter wajib diisi")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
-}
-
-func (s *Server) handleBotLoginStop(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	s.loginMgr.Stop(uid)
-	writeJSON(w, http.StatusOK, map[string]bool{"stopped": true})
-}
-
-func (s *Server) handleCalendarAuthURL(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	authURL, err := s.calendar.AuthURL(uid)
+	if req.Name == "" {
+		req.Name = strings.Split(req.Email, "@")[0]
+	}
+	role := "user"
+	if req.Role == "superadmin" {
+		role = "superadmin"
+	}
+	hash, err := auth.HashPassword(req.Password)
 	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+		writeError(w, http.StatusInternalServerError, "failed to hash password")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"url": authURL})
-}
-
-func (s *Server) handleCalendarCallback(w http.ResponseWriter, r *http.Request) {
-	code := r.URL.Query().Get("code")
-	state := r.URL.Query().Get("state")
-	if code == "" || state == "" {
-		http.Redirect(w, r, "/settings?calendar=error", http.StatusFound)
-		return
-	}
-	uid, err := s.calendar.HandleCallback(r.Context(), code, state)
+	u, err := s.store.CreateUser(r.Context(), req.Email, req.Name, hash, role)
 	if err != nil {
-		s.log.Warn("google calendar callback failed", "err", err)
-		http.Redirect(w, r, "/settings?calendar=error", http.StatusFound)
+		writeError(w, http.StatusConflict, "email sudah terdaftar")
 		return
 	}
-	if user, err := s.store.GetUserByID(r.Context(), uid); err == nil {
-		_, _ = s.calendar.SyncUser(r.Context(), user)
-	}
-	http.Redirect(w, r, "/settings?calendar=connected", http.StatusFound)
+	writeJSON(w, http.StatusCreated, u)
 }
 
-func (s *Server) handleCalendarSync(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	user, err := s.store.GetUserByID(r.Context(), uid)
+func (s *Server) handleAdminUpdateUser(w http.ResponseWriter, r *http.Request) {
+	adminID, _ := auth.UserIDFromContext(r.Context())
+	targetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	existing, err := s.store.GetUserByID(r.Context(), targetID)
 	if err != nil {
 		writeError(w, http.StatusNotFound, "user not found")
 		return
 	}
-	n, err := s.calendar.SyncUser(r.Context(), user)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, err.Error())
+
+	var req struct {
+		Name     string `json:"name"`
+		Role     string `json:"role"`
+		IsActive *bool  `json:"is_active"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid JSON")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]int{"synced": n})
-}
+	name := strings.TrimSpace(req.Name)
+	if name == "" {
+		name = existing.Name
+	}
+	role := existing.Role
+	if req.Role == "user" || req.Role == "superadmin" {
+		role = req.Role
+	}
+	isActive := existing.IsActive
+	if req.IsActive != nil {
+		isActive = *req.IsActive
+	}
+	if targetID == adminID {
+		role = "superadmin"
+		isActive = true
+	}
 
-func (s *Server) handleCalendarDisconnect(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	if err := s.store.DisconnectGoogle(r.Context(), uid); err != nil {
+	var passHash string
+	if strings.TrimSpace(req.Password) != "" {
+		if len(req.Password) < 6 {
+			writeError(w, http.StatusBadRequest, "password baru minimal 6 karakter")
+			return
+		}
+		passHash, err = auth.HashPassword(req.Password)
+		if err != nil {
+			writeError(w, http.StatusInternalServerError, "failed to hash password")
+			return
+		}
+	}
+
+	if err := s.store.AdminUpdateUser(r.Context(), targetID, name, role, isActive, passHash); err != nil {
 		writeError(w, http.StatusInternalServerError, err.Error())
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	updated, _ := s.store.GetUserByID(r.Context(), targetID)
+	writeJSON(w, http.StatusOK, updated)
 }
+
+func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	adminID, _ := auth.UserIDFromContext(r.Context())
+	targetID, err := uuid.Parse(chi.URLParam(r, "id"))
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid user id")
+		return
+	}
+	if targetID == adminID {
+		writeError(w, http.StatusBadRequest, "tidak dapat menghapus akun sendiri")
+		return
+	}
+	audioPaths, err := s.store.AdminDeleteUser(r.Context(), targetID)
+	if err != nil {
+		if errors.Is(err, db.ErrNotFound) {
+			writeError(w, http.StatusNotFound, "user not found")
+			return
+		}
+		writeError(w, http.StatusInternalServerError, err.Error())
+		return
+	}
+	for _, p := range audioPaths {
+		_ = os.Remove(p)
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
+}
+
+// --- Meetings ---
 
 func (s *Server) handleListMeetings(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
@@ -447,68 +570,6 @@ func (s *Server) handleListMeetings(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, meetings)
 }
 
-func (s *Server) handleJoinMeeting(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	user, err := s.store.GetUserByID(r.Context(), uid)
-	if err != nil {
-		writeError(w, http.StatusNotFound, "user not found")
-		return
-	}
-
-	var req struct {
-		Title    string `json:"title"`
-		MeetURL  string `json:"meet_url"`
-		Language string `json:"language"`
-		BotName  string `json:"bot_name"`
-	}
-	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
-		writeError(w, http.StatusBadRequest, "invalid JSON")
-		return
-	}
-
-	req.MeetURL = strings.TrimSpace(req.MeetURL)
-	if !meetLinkPattern.MatchString(req.MeetURL) {
-		writeError(w, http.StatusBadRequest, "valid Google Meet URL required (https://meet.google.com/xxx-yyyy-zzz)")
-		return
-	}
-	if strings.TrimSpace(req.Title) == "" {
-		req.Title = "Google Meet (" + time.Now().Format("02 Jan 15:04") + ")"
-	}
-	lang := strings.TrimSpace(req.Language)
-	if lang == "" {
-		lang = user.PreferredLanguage
-	}
-
-	m := &db.Meeting{
-		ID:       uuid.New(),
-		UserID:   uid,
-		Title:    strings.TrimSpace(req.Title),
-		MeetURL:  req.MeetURL,
-		Source:   "manual",
-		Status:   "joining",
-		Language: lang,
-	}
-	if err := s.store.CreateMeeting(r.Context(), m); err != nil {
-		writeError(w, http.StatusInternalServerError, err.Error())
-		return
-	}
-
-	botName := strings.TrimSpace(req.BotName)
-	if botName == "" {
-		botName = user.BotName
-	}
-
-	if err := s.processor.BotManager().StartBot(context.Background(), m, botName, user.BotStorageState); err != nil {
-		_ = s.store.UpdateMeetingStatus(r.Context(), m.ID, "failed", err.Error())
-		m.Status = "failed"
-		m.ErrorMessage = err.Error()
-		writeJSON(w, http.StatusConflict, m)
-		return
-	}
-
-	writeJSON(w, http.StatusCreated, m)
-}
-
 func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
 	user, err := s.store.GetUserByID(r.Context(), uid)
@@ -517,7 +578,6 @@ func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// Max 500 MB upload
 	r.Body = http.MaxBytesReader(w, r.Body, 500<<20)
 	if err := r.ParseMultipartForm(32 << 20); err != nil {
 		writeError(w, http.StatusBadRequest, "failed to parse upload (max 500MB)")
@@ -539,9 +599,12 @@ func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
 	if lang == "" {
 		lang = user.PreferredLanguage
 	}
-	var spans []bot.SpeakerSpan
+	var spans []aligner.SpeakerSpan
+	source := "upload"
 	if rawSpans := strings.TrimSpace(r.FormValue("speaker_spans")); rawSpans != "" {
-		_ = json.Unmarshal([]byte(rawSpans), &spans)
+		if err := json.Unmarshal([]byte(rawSpans), &spans); err == nil && len(spans) > 0 {
+			source = "extension"
+		}
 	}
 
 	meetingID := uuid.New()
@@ -570,7 +633,7 @@ func (s *Server) handleUploadMeeting(w http.ResponseWriter, r *http.Request) {
 		ID:        meetingID,
 		UserID:    uid,
 		Title:     title,
-		Source:    "upload",
+		Source:    source,
 		Status:    "processing",
 		Language:  lang,
 		AudioPath: rawPath,
@@ -658,7 +721,6 @@ func (s *Server) handleDeleteMeeting(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "invalid meeting id")
 		return
 	}
-	s.processor.BotManager().StopBot(id)
 	audioPath, err := s.store.DeleteMeeting(r.Context(), uid, id)
 	if err != nil {
 		if errors.Is(err, db.ErrNotFound) {
@@ -672,21 +734,6 @@ func (s *Server) handleDeleteMeeting(w http.ResponseWriter, r *http.Request) {
 		_ = os.Remove(audioPath)
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"deleted": true})
-}
-
-func (s *Server) handleStopMeetingBot(w http.ResponseWriter, r *http.Request) {
-	uid, _ := auth.UserIDFromContext(r.Context())
-	id, err := uuid.Parse(chi.URLParam(r, "id"))
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid meeting id")
-		return
-	}
-	if _, err := s.store.GetMeeting(r.Context(), uid, id); err != nil {
-		writeError(w, http.StatusNotFound, "meeting not found")
-		return
-	}
-	stopped := s.processor.BotManager().StopBot(id)
-	writeJSON(w, http.StatusOK, map[string]bool{"stopped": stopped})
 }
 
 func (s *Server) handleReprocessMeeting(w http.ResponseWriter, r *http.Request) {
@@ -761,6 +808,11 @@ func (s *Server) handleListMeetingChat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAskMeeting(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
 	id, err := uuid.Parse(chi.URLParam(r, "id"))
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid meeting id")
@@ -782,7 +834,7 @@ func (s *Server) handleAskMeeting(w http.ResponseWriter, r *http.Request) {
 	history, _ := s.store.ListChatMessages(r.Context(), uid, &id, 20)
 	segments, _ := s.store.ListTranscriptSegments(r.Context(), id)
 
-	answer, err := s.ai.AskMeeting(r.Context(), m, segments, history, strings.TrimSpace(req.Question))
+	answer, err := s.ai.AskMeeting(r.Context(), user.GroqAPIKey, m, segments, history, strings.TrimSpace(req.Question))
 	if err != nil {
 		s.log.Error("ask meeting failed", "meeting_id", id, "err", err)
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
@@ -809,6 +861,11 @@ func (s *Server) handleListGlobalChat(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAskGlobal(w http.ResponseWriter, r *http.Request) {
 	uid, _ := auth.UserIDFromContext(r.Context())
+	user, err := s.store.GetUserByID(r.Context(), uid)
+	if err != nil {
+		writeError(w, http.StatusNotFound, "user not found")
+		return
+	}
 	var req struct {
 		Question string `json:"question"`
 	}
@@ -817,7 +874,7 @@ func (s *Server) handleAskGlobal(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	history, _ := s.store.ListChatMessages(r.Context(), uid, nil, 20)
-	answer, hits, err := s.ai.AskGlobal(r.Context(), uid, history, strings.TrimSpace(req.Question))
+	answer, hits, err := s.ai.AskGlobal(r.Context(), user.GroqAPIKey, uid, history, strings.TrimSpace(req.Question))
 	if err != nil {
 		s.log.Error("ask global failed", "user_id", uid, "err", err)
 		writeError(w, http.StatusUnprocessableEntity, err.Error())
